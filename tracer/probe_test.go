@@ -7,12 +7,26 @@ import (
 	"context"
 	"testing"
 
+	cebpf "github.com/cilium/ebpf"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	pm "go.opentelemetry.io/ebpf-profiler/processmanager"
 	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 )
+
+func TestPerfEventCollectTrampolineSpec(t *testing.T) {
+	ctx := &ProbeContext{}
+	coll, err := ctx.CollectionSpecWith(nil,
+		[]string{"perf_event__direct"}, []string{"origin_id_probe"})
+	require.NoError(t, err)
+
+	prog, ok := coll.Programs["perf_event__direct"]
+	require.True(t, ok)
+	assert.Equal(t, cebpf.PerfEvent, prog.Type)
+	assert.Contains(t, coll.Variables, "origin_id_probe")
+}
 
 func TestParseProbe(t *testing.T) {
 	tests := map[string]struct {
