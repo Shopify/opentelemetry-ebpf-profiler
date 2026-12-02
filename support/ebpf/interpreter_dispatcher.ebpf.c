@@ -471,20 +471,23 @@ static EBPF_INLINE void maybe_add_golang_labels(PerCPURecord *record)
 }
 
 // unwind_stop is the tail call destination for PROG_UNWIND_STOP.
-SEC("multi/unwind_stop")
-static EBPF_INLINE int unwind_stop(struct pt_regs *ctx)
+//
+// The `lbr_capable` must be true for the perf_event program and false for the
+// kprobe variant where bpf_read_branch_records is not allowed.
+static EBPF_INLINE int unwind_stop(struct pt_regs *ctx, const bool lbr_capable)
 {
   PerCPURecord *record = get_per_cpu_record();
   if (!record)
     return -1;
   Trace *trace       = &record->trace;
   UnwindState *state = &record->state;
+  bool lbr_only      = origin_id_amd_brs != 0 && trace->origin == origin_id_amd_brs;
 
   maybe_add_otel_span_trace_id(trace);
 
   // If the stack is otherwise empty, push an error for that: we should
   // never encounter empty stacks for successful unwinding.
-  if (trace->num_frames == 0 && trace->kernel_frame_end == 0) {
+  if (trace->num_frames == 0 && trace->kernel_frame_end == 0 && !lbr_only) {
     DEBUG_PRINT("unwind_stop called but the stack is empty");
     increment_metric(metricID_ErrEmptyStack);
     if (!state->unwind_error) {
@@ -532,6 +535,19 @@ static EBPF_INLINE int unwind_stop(struct pt_regs *ctx)
 
   trace->frame_data_end = end_variable_data(trace, sizeof(u64));
 
+  // Capture branch records only for samples whose origin uses branch sampling.
+  // Gating on trace->origin (not just on whether the origin is registered) avoids
+  // a wasted bpf_read_branch_records() call on every SW cpu-clock sample when HW
+  // cpu-cycles or AMD BRS is also enabled.
+  if (
+    lbr_capable && ((origin_id_hw_cpu_cycles != 0 && trace->origin == origin_id_hw_cpu_cycles) ||
+                    (origin_id_amd_brs != 0 && trace->origin == origin_id_amd_brs))) {
+    collect_lbr_stack(ctx, trace);
+  }
+  if (lbr_only && trace->branch_record_end == 0) {
+    return 0;
+  }
+
   maybe_add_golang_labels(record);
   // Thread context overrides both IDs from maybe_add_otel_span_trace_id unless
   // both thread context IDs are zero.
@@ -540,5 +556,23 @@ static EBPF_INLINE int unwind_stop(struct pt_regs *ctx)
 
   return 0;
 }
+
+#ifndef TESTING_COREDUMP
+// unwind_stop needs a per-variant compile-time `lbr_capable` constant: the
+// perf_event variant enables the bpf_read_branch_records() call path; the kprobe
+// variant elides it so the verifier never sees the helper for a program type
+// that does not allow it.
+SEC("perf_event/unwind_stop")
+int perf_unwind_stop(struct pt_regs *ctx)
+{
+  return unwind_stop(ctx, true);
+}
+
+SEC("kprobe/unwind_stop")
+int kprobe_unwind_stop(struct pt_regs *ctx)
+{
+  return unwind_stop(ctx, false);
+}
+#endif
 
 char _license[] SEC("license") = "GPL";

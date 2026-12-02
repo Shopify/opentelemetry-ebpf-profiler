@@ -44,6 +44,9 @@ type traceEvent struct {
 	ContextValues []uint64
 	KernelFrames  []uint64
 	FrameData     []uint64
+	// BranchRecords holds the branch records (Intel LBR / AMD LbrExtV2 / AMD BRS)
+	// captured for this trace, aliasing raw. Empty for samples without branch sampling.
+	BranchRecords []support.LBREntry
 
 	// KTime is the capture time in CLOCK_BOOTTIME nanoseconds, see times.KTime.
 	KTime     int64
@@ -79,26 +82,37 @@ func validateRecord(raw []byte) error {
 	}
 
 	// Sections are appended in a fixed order; a zero end means absent. The
-	// first three hold uint64 values and must end 8-byte aligned.
+	// first three hold uint64 values (8-byte aligned) and the fourth holds
+	// LBREntry structs (24-byte aligned, capped at MaxBranchRecords).
 	pos := uint16(0)
 	for _, section := range [...]struct {
-		end     uint16
-		name    string
-		aligned bool // section holds uint64 values
+		end      uint16
+		name     string
+		elemSize uint16 // required element byte multiple (1 = unaligned)
+		maxCount uint16 // maximum element count (0 = unbounded)
 	}{
-		{ptr.Context_value_end, "context value", true},
-		{ptr.Kernel_frame_end, "kernel_frame", true},
-		{ptr.Frame_data_end, "frame", true},
-		{ptr.Golang_label_end, "golang label", false},
-		{ptr.Thread_label_end, "thread label", false},
+		{ptr.Context_value_end, "context value", 8, 0},
+		{ptr.Kernel_frame_end, "kernel_frame", 8, 0},
+		{ptr.Frame_data_end, "frame", 8, 0},
+		{ptr.Branch_record_end, "branch record", uint16(unsafe.Sizeof(support.LBREntry{})), support.MaxBranchRecords},
+		{ptr.Golang_label_end, "golang label", 1, 0},
+		{ptr.Thread_label_end, "thread label", 1, 0},
 	} {
 		if section.end == 0 {
 			continue
 		}
-		if section.end < pos || section.end > ptr.Variable_data_end ||
-			(section.aligned && section.end%8 != 0) {
+		if section.end < pos || section.end > ptr.Variable_data_end {
 			return fmt.Errorf("%s end %d: not in range [%d, %d]: %w",
 				section.name, section.end, pos, ptr.Variable_data_end, ErrRecordUnexpectedSize)
+		}
+		size := section.end - pos
+		if section.elemSize > 1 && size%section.elemSize != 0 {
+			return fmt.Errorf("%s size %d is not a multiple of %d: %w",
+				section.name, size, section.elemSize, ErrRecordUnexpectedSize)
+		}
+		if section.maxCount > 0 && size/section.elemSize > section.maxCount {
+			return fmt.Errorf("%s count %d exceeds maximum %d: %w",
+				section.name, size/section.elemSize, section.maxCount, ErrRecordUnexpectedSize)
 		}
 		pos = (section.end + 7) &^ 7
 	}

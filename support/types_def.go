@@ -33,6 +33,7 @@ const (
 	FrameMarkerLuaJIT  = C.FRAME_MARKER_LUAJIT
 	FrameMarkerBEAM    = C.FRAME_MARKER_BEAM
 	FrameMarkerGo      = C.FRAME_MARKER_GO
+	FrameMarkerLBR     = C.FRAME_MARKER_LBR
 )
 
 const (
@@ -147,7 +148,11 @@ type StackDeltaPageDesc C.StackDeltaPageDesc
 type SystemAnalysis C.SystemAnalysis
 type TSDInfo C.TSDInfo
 type TLSVarInfo C.TLSVarInfo
+type LBREntry C.LBREntry
 type Trace C.Trace
+
+const MaxBranchRecords = C.MAX_BRANCH_RECORDS
+
 type UnwindInfo C.UnwindInfo
 
 type BEAMProcInfo C.BEAMProcInfo

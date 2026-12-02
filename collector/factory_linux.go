@@ -48,6 +48,7 @@ func defaultConfig() component.Config {
 		ClockSyncInterval:      3 * time.Minute,
 		BPFFSRoot:              "/sys/fs/bpf/",
 		ErrorMode:              config.PropagateError,
+		EnableSWCPUClock:       true,
 	}
 }
 

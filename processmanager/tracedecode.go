@@ -45,6 +45,25 @@ func (vd *variableDataDecoder) uint64s(end uint16, field string) ([]uint64, erro
 	return unsafe.Slice((*uint64)(unsafe.Pointer(unsafe.SliceData(data))), n), nil
 }
 
+// branchRecords returns the section ending at end reinterpreted as LBREntry values.
+func (vd *variableDataDecoder) branchRecords(end uint16, field string) ([]support.LBREntry, error) {
+	data, err := vd.bytes(end, field)
+	if data == nil {
+		return nil, err
+	}
+	const entrySize = int(unsafe.Sizeof(support.LBREntry{}))
+	if len(data)%entrySize != 0 {
+		return nil, fmt.Errorf("%s size %d is not a multiple of %d: %w",
+			field, len(data), entrySize, ErrRecordUnexpectedSize)
+	}
+	n := len(data) / entrySize
+	if n > support.MaxBranchRecords {
+		return nil, fmt.Errorf("%s count %d exceeds maximum %d: %w",
+			field, n, support.MaxBranchRecords, ErrRecordUnexpectedSize)
+	}
+	return unsafe.Slice((*support.LBREntry)(unsafe.Pointer(unsafe.SliceData(data))), n), nil
+}
+
 // decodeTrace parses the copied record into e; its layout was validated by
 // HandleTrace.
 func (pm *ProcessManager) decodeTrace(e *traceEvent) error {
@@ -73,6 +92,9 @@ func (pm *ProcessManager) decodeTrace(e *traceEvent) error {
 		return err
 	}
 	if e.FrameData, err = vd.uint64s(ptr.Frame_data_end, "frame"); err != nil {
+		return err
+	}
+	if e.BranchRecords, err = vd.branchRecords(ptr.Branch_record_end, "branch record"); err != nil {
 		return err
 	}
 

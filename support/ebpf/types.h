@@ -672,22 +672,44 @@ typedef struct GolangLabel {
 // https://github.com/open-telemetry/opentelemetry-specification/blob/main/oteps/profiles/4947-thread-ctx.md#thread-local-context-record
 #define MAX_THREAD_LABEL_DATA_SZ 640
 
-// Bytes reserved after frames, shared by thread context and Go labels. Usually,
-// a process should have only one of these label sources. The reserve is the
-// larger of their limits, guaranteeing one full payload from either source
+// LBREntry is the on-the-wire representation of a single branch record. Its
+// layout is byte-compatible with the leading fields of the kernel's
+// struct perf_branch_entry (from, to, packed flags), so bpf_read_branch_records()
+// can write directly into an array of these. It is intentionally free of
+// bitfields so that cgo -godefs mirrors it into clean Go uint64 fields.
+typedef struct LBREntry {
+  u64 from;
+  u64 to;
+  u64 flags;
+} LBREntry;
+
+_Static_assert(
+  sizeof(LBREntry) == sizeof(struct perf_branch_entry),
+  "LBREntry must match the kernel perf_branch_entry ABI size");
+
+// Maximum size used for branch records (Intel LBR / AMD LbrExtV2 / AMD BRS).
+#define MAX_LBR_DATA_SZ sizeof(LBREntry[MAX_BRANCH_RECORDS])
+
+// Bytes reserved after frames for labels (Go labels or thread context labels).
+// Usually, a process should have only one of these label sources. The reserve is
+// the larger of their limits, guaranteeing one full payload from either source
 // even when frame data is full. Both sections can also use unused frame-data
 // space, so both usually fit when present.
 // unwind_stop writes Go labels first, since Go usually hosts the process.
 // Thread context labels use the remaining space and are omitted if their
 // payload, capped at MAX_THREAD_LABEL_DATA_SZ, does not fit.
-#define MAX_FRAME_TRAILER_DATA_SZ                                                                  \
+#define MAX_LABEL_DATA_SZ                                                                          \
   (MAX_GO_LABEL_DATA_SZ > MAX_THREAD_LABEL_DATA_SZ ? MAX_GO_LABEL_DATA_SZ                          \
                                                    : MAX_THREAD_LABEL_DATA_SZ)
+
+// Bytes reserved after frames for branch records and labels.
+#define MAX_FRAME_TRAILER_DATA_SZ (MAX_LBR_DATA_SZ + MAX_LABEL_DATA_SZ)
 
 // The variable data portion of trace layout as:
 //   u64          context_value[];
 //   u64          kernel_frame[];
 //   u64          frame_data[];
+//   LBREntry     branch_records[];
 //   GolangLabel  golang_labels[];
 //   u8           thread_labels[];
 // The length of each dynamic portion is determined by the subsequent
@@ -726,6 +748,7 @@ typedef struct Trace {
   u16 context_value_end;
   u16 kernel_frame_end;
   u16 frame_data_end;
+  u16 branch_record_end;
   u16 golang_label_end;
   u16 thread_label_end;
   u16 variable_data_end;

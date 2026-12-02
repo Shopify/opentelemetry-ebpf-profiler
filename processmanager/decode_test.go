@@ -222,3 +222,90 @@ func TestValidateRecord(t *testing.T) {
 	require.ErrorIs(t, validateRecord(pfunsafe.FromPointer(&header)),
 		ErrRecordUnexpectedSize)
 }
+
+func TestDecodeTraceBranchRecords(t *testing.T) {
+	t.Run("frames branch records and Go labels", func(t *testing.T) {
+		pmv, originID := newTestDecodePM(t)
+
+		frames := []uint64{0xffffffff81001000, 0x555555554100}
+		lbrEntries := []support.LBREntry{
+			{From: 0x555555554100, To: 0x555555554200, Flags: 0x1},
+			{From: 0xffffffff81002000, To: 0x555555554300, Flags: 0x2 | (17 << 4)},
+		}
+		label := support.GolangLabel{}
+		copy(label.Key[:], "k")
+		copy(label.Val[:], "v")
+
+		var data []byte
+		data = append(data, pfunsafe.FromSlice(frames[:1])...)
+		kernelEnd := uint16(len(data))
+		data = append(data, pfunsafe.FromSlice(frames[1:])...)
+		frameEnd := uint16(len(data))
+		data = append(data, pfunsafe.FromSlice(lbrEntries)...)
+		lbrEnd := uint16(len(data))
+		data = append(data, pfunsafe.FromPointer(&label)...)
+		goLabelEnd := uint16(len(data))
+
+		header := support.Trace{
+			Pid:               123,
+			Origin:            originID,
+			Kernel_frame_end:  kernelEnd,
+			Frame_data_end:    frameEnd,
+			Branch_record_end: lbrEnd,
+			Golang_label_end:  goLabelEnd,
+			Variable_data_end: uint16(len(data)),
+			Num_frames:        1,
+		}
+		raw := append(pfunsafe.FromPointer(&header), data...)
+		trace := pmv.decodeRecord(t, raw)
+		require.Equal(t, frames[:1], trace.KernelFrames)
+		require.Equal(t, frames[1:], trace.FrameData)
+		require.Equal(t, lbrEntries, trace.BranchRecords)
+		require.Equal(t, "v", trace.CustomLabels[libpf.Intern("k")].String())
+	})
+
+	t.Run("LBR-only AMD BRS trace", func(t *testing.T) {
+		pmv, originID := newTestDecodePM(t)
+
+		lbrEntries := []support.LBREntry{
+			{From: 0x7f0000001000, To: 0x7f0000001050, Flags: 0x1},
+		}
+		data := append([]byte(nil), pfunsafe.FromSlice(lbrEntries)...)
+		header := support.Trace{
+			Pid:               456,
+			Origin:            originID,
+			Branch_record_end: uint16(len(data)),
+			Variable_data_end: uint16(len(data)),
+		}
+		raw := append(pfunsafe.FromPointer(&header), data...)
+		trace := pmv.decodeRecord(t, raw)
+		require.Empty(t, trace.KernelFrames)
+		require.Empty(t, trace.FrameData)
+		require.Equal(t, lbrEntries, trace.BranchRecords)
+	})
+
+	t.Run("misaligned branch record section rejected", func(t *testing.T) {
+		data := make([]byte, 16) // not a multiple of sizeof(LBREntry) == 24
+		header := support.Trace{
+			Pid:               789,
+			Origin:            1,
+			Branch_record_end: uint16(len(data)),
+			Variable_data_end: uint16(len(data)),
+		}
+		raw := append(pfunsafe.FromPointer(&header), data...)
+		require.ErrorIs(t, validateRecord(raw), ErrRecordUnexpectedSize)
+	})
+
+	t.Run("branch record count exceeding MaxBranchRecords rejected", func(t *testing.T) {
+		tooMany := make([]support.LBREntry, support.MaxBranchRecords+1)
+		data := append([]byte(nil), pfunsafe.FromSlice(tooMany)...)
+		header := support.Trace{
+			Pid:               790,
+			Origin:            1,
+			Branch_record_end: uint16(len(data)),
+			Variable_data_end: uint16(len(data)),
+		}
+		raw := append(pfunsafe.FromPointer(&header), data...)
+		require.ErrorIs(t, validateRecord(raw), ErrRecordUnexpectedSize)
+	})
+}

@@ -40,6 +40,12 @@ extern u32 vma_vm_flags_offset;
 // origin_id_sampling is declared in native_stack_trace.ebpf.c
 extern u16 origin_id_sampling;
 
+// origin_id_hw_cpu_cycles is declared in native_stack_trace.ebpf.c
+extern u16 origin_id_hw_cpu_cycles;
+
+// origin_id_amd_brs is declared in native_stack_trace.ebpf.c
+extern u16 origin_id_amd_brs;
+
 // pid_ns_translation_mode is declared in native_stack_trace.ebpf.c
 extern u8 pid_ns_translation_mode;
 
@@ -505,6 +511,7 @@ static inline EBPF_INLINE PerCPURecord *get_pristine_per_cpu_record()
   trace->context_value_end = 0;
   trace->kernel_frame_end  = 0;
   trace->frame_data_end    = 0;
+  trace->branch_record_end = 0;
   trace->golang_label_end  = 0;
   trace->thread_label_end  = 0;
   trace->variable_data_end = 0;
@@ -783,6 +790,31 @@ static inline EBPF_INLINE void send_trace(UNUSED void *ctx, Trace *trace)
 static inline EBPF_INLINE bool is_kernel_address(u64 addr)
 {
   return addr & 0xFF00000000000000UL;
+}
+// collect_lbr_stack reads the CPU's last branch records straight into the
+// trace's variable_data buffer via bpf_read_branch_records() and records the
+// section end offset. The helper fills the whole array in a single call, so
+// there is no per-entry loop; this avoids bpf_loop() and therefore works on
+// kernels older than 5.17. Kernel-address filtering and mapping resolution are
+// performed in userspace. Requires a perf_event program type.
+//
+// Supported hardware paths: Intel LBR, AMD LbrExtV2 (Zen 4+), AMD BRS.
+static inline EBPF_INLINE void collect_lbr_stack(void *ctx, Trace *trace)
+{
+  const u16 max_bytes = MAX_LBR_DATA_SZ;
+
+  void *data = reserve_variable_data(trace, max_bytes, MAX_LABEL_DATA_SZ);
+  if (!data) {
+    return;
+  }
+  long written = bpf_read_branch_records(ctx, data, max_bytes, 0);
+  if (written <= 0) {
+    return;
+  }
+  u16 bytes = (u16)MIN((u64)written, (u64)max_bytes);
+  commit_variable_data(trace, bytes);
+  // LBREntry is 24 bytes (a multiple of 8).
+  trace->branch_record_end = end_variable_data(trace, sizeof(LBREntry));
 }
 
 // Reads a bias_and_unwind_program value from PIDPageMappingInfo
@@ -1228,7 +1260,6 @@ unwind_trace(struct pt_regs *ctx, PerCPURecord *record, bool kernel_frames)
     goto exit;
   }
 
-  // Preload this trace's go_procs entry into record->goOffsets.
   GoRuntimeOffsets *go_offsets = bpf_map_lookup_elem(&go_procs, &pid);
   if (go_offsets) {
     record->goOffsets = *go_offsets;
@@ -1274,4 +1305,17 @@ static inline EBPF_INLINE int collect_trace(
     return 0;
   }
   return unwind_trace(ctx, record, true);
+}
+
+// collect_lbr_only_trace handles LBR-only samples (e.g. AMD BRS). It initialises
+// a Trace header (no call-stack unwinding) and tail-calls into unwind_stop, where
+// collect_lbr_stack() reads the branch records and send_trace() emits the trace.
+static inline EBPF_INLINE int collect_lbr_only_trace(
+  struct pt_regs *ctx, u16 origin, u32 pid, u32 tid, u64 group_leader, u64 trace_timestamp)
+{
+  PerCPURecord *record = prepare_trace(origin, pid, tid, group_leader, trace_timestamp);
+  if (!record) {
+    return 0;
+  }
+  return tail_call(ctx, record, PROG_UNWIND_STOP);
 }
