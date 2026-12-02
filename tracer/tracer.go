@@ -304,6 +304,10 @@ type Config struct {
 	// CPU for older generation. Failure to enable branch sampling will not terminate
 	// the profilers if we managed to attach any other events
 	EnableBranchSampling bool
+	// LBRHandler is an optional hook that receives resolved LBR branch records
+	// with their raw perf_branch_entry flags preserved. When set, synthetic
+	// libpf.LBRFrame entries are not appended to regular call-stack traces.
+	LBRHandler pm.LBRHandler
 }
 
 // hookPoint specifies the group and name of the hooked point in the kernel.
@@ -390,6 +394,7 @@ func NewTracer(ctx context.Context, cfg *Config) (*Tracer, error) {
 		IncludeEnvVars:        cfg.IncludeEnvVars,
 		ProcessMetaEnrichers:  cfg.ProcessMetaEnrichers,
 		Origins:               origins,
+		LBRHandler:            cfg.LBRHandler,
 	})
 	if err != nil {
 		lifecycleCancel()

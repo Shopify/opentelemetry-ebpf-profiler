@@ -174,7 +174,27 @@ type ProcessManager struct {
 	// threadLabels resolves thread-context label payloads and tracks how many
 	// were dropped.
 	threadLabels threadLabelResolver
+
+	// lbrHandler, when non-nil, receives resolved LBR branch records instead of
+	// appending synthetic libpf.LBRFrame entries to trace.Frames.
+	lbrHandler LBRHandler
 }
+
+// ResolvedLBREntry represents a single hardware branch record (Intel LBR /
+// AMD LbrExtV2 / AMD BRS) resolved into ELF virtual address space with its
+// backing mappings and raw kernel perf_branch_entry flags preserved.
+type ResolvedLBREntry struct {
+	FromELFVA   libpf.Address
+	ToELFVA     libpf.Address
+	FromMapping libpf.FrameMapping // Valid() == false if kernel/unmapped
+	ToMapping   libpf.FrameMapping // Valid() == false if kernel/unmapped
+	Flags       uint64             // raw kernel perf_branch_entry flags (bit 0 = mispred, bit 1 = predicted, etc.)
+}
+
+// LBRHandler receives resolved LBR branch records captured with a trace.
+// When configured on ProcessManager, HandleTrace invokes the handler instead
+// of appending synthetic libpf.LBRFrame entries to trace.Frames.
+type LBRHandler func(pid libpf.PID, comm libpf.String, meta process.Meta, entries []ResolvedLBREntry)
 
 // Mapping represents an executable memory mapping of a process.
 type Mapping struct {

@@ -9,6 +9,7 @@ import (
 	"go.opentelemetry.io/collector/consumer/xconsumer"
 
 	"go.opentelemetry.io/ebpf-profiler/process"
+	pm "go.opentelemetry.io/ebpf-profiler/processmanager"
 	"go.opentelemetry.io/ebpf-profiler/reporter"
 )
 
@@ -19,6 +20,7 @@ type Option interface {
 type receiverOption struct {
 	executableReporter   reporter.ExecutableReporter
 	processMetaEnrichers []process.MetaEnricher
+	lbrHandler           pm.LBRHandler
 	reporterFactory      func(cfg *reporter.Config, nextConsumer xconsumer.Profiles) (reporter.Reporter, error)
 	onShutdown           func() error
 }
@@ -57,5 +59,15 @@ func WithReporterFactory(reporterFactory func(cfg *reporter.Config, nextConsumer
 func WithProcessMetaEnricher(enrichers ...process.MetaEnricher) Option {
 	return optFunc(func(option *receiverOption) {
 		option.processMetaEnrichers = append(option.processMetaEnrichers, enrichers...)
+	})
+}
+
+// WithLBRHandler registers an optional callback that receives resolved hardware
+// branch records (LBR / AMD BRS) with their raw kernel perf_branch_entry flags
+// preserved. When set, synthetic libpf.LBRFrame entries are not appended to
+// regular OTLP call-stack traces.
+func WithLBRHandler(handler pm.LBRHandler) Option {
+	return optFunc(func(option *receiverOption) {
+		option.lbrHandler = handler
 	})
 }
