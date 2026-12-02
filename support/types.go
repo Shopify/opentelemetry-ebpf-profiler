@@ -25,6 +25,7 @@ const (
 	FrameMarkerLuaJIT  = 0xd
 	FrameMarkerBEAM    = 0xc
 	FrameMarkerGo      = 0xb
+	FrameMarkerLBR     = 0xe
 )
 
 const (
@@ -210,6 +211,11 @@ type TLSVarInfo struct {
 	Valid      bool
 	Pad_cgo_0  [1]byte
 }
+type LBREntry struct {
+	From  uint64
+	To    uint64
+	Flags uint64
+}
 type Trace struct {
 	Pid               uint32
 	Tid               uint32
@@ -221,13 +227,17 @@ type Trace struct {
 	Context_value_end uint16
 	Kernel_frame_end  uint16
 	Frame_data_end    uint16
+	Branch_record_end uint16
 	Golang_label_end  uint16
 	Thread_label_end  uint16
 	Variable_data_end uint16
 	Num_frames        uint16
 	Origin            uint16
-	Pad_cgo_0         [4]byte
+	Pad_cgo_0         [2]byte
 }
+
+const MaxBranchRecords = 0x20
+
 type UnwindInfo struct {
 	Flags       uint8
 	BaseReg     uint8
@@ -402,7 +412,7 @@ type LuaJITProcInfo struct {
 const (
 	Sizeof_StackDelta    = 0x4
 	Sizeof_TraceHeader   = 0x50
-	Sizeof_TraceWithData = 0x50 + 0x6280
+	Sizeof_TraceWithData = 0x50 + 0x6580
 	Sizeof_GolangLabel   = 0x40
 
 	sizeof_PHPProcInfo           = 0x18
