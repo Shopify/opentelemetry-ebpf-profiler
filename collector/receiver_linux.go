@@ -276,6 +276,7 @@ func (r *profilesReceiver) tracerConfig() *tracer.Config {
 		EnableSWCPUClock:            cfg.EnableSWCPUClock,
 		EnableHWCPUCycles:           cfg.EnableHWCPUCycles,
 		EnableBranchSampling:        cfg.EnableBranchSampling,
+		LBRHandler:                  opts.lbrHandler,
 	}
 }
 

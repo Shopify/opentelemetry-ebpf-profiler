@@ -74,6 +74,7 @@ type Config struct {
 	FilterErrorFrames     bool
 	IncludeEnvVars        libpf.Set[string]
 	ProcessMetaEnrichers  []process.MetaEnricher
+	LBRHandler            LBRHandler
 }
 
 // New creates a new ProcessManager which is responsible for keeping track of loading
@@ -145,6 +146,7 @@ func New(ctx context.Context, cfg Config) (*ProcessManager, error) {
 		filterErrorFrames:        cfg.FilterErrorFrames,
 		metaEnrichers:            metaEnrichers,
 		attachedProbes:           make(map[libpf.PID]map[ProbeAttacher]libpf.Void),
+		lbrHandler:               cfg.LBRHandler,
 	}
 
 	collectInterpreterMetrics(ctx, pm, cfg.MonitorInterval)
@@ -344,6 +346,47 @@ func isKernelAddress(addr uint64) bool {
 	return addr&0xFF00000000000000 != 0
 }
 
+// resolveLBREntries resolves raw eBPF branch records into ELF virtual address
+// space while preserving raw perf_branch_entry flags.
+//
+// Entries whose target (To) is a kernel address or unmapped are skipped.
+// Entries whose source (From) is a kernel address or unmapped are kept with an
+// invalid FromMapping (and FromELFVA == 0) whenever To resolves to a valid user
+// mapping, so downstream consumers (such as llvm-profgen) retain external-source
+// -> internal-target transitions for function head samples.
+func (pm *ProcessManager) resolveLBREntries(pid libpf.PID,
+	entries []support.LBREntry,
+) []ResolvedLBREntry {
+	resolved := make([]ResolvedLBREntry, 0, len(entries))
+	for i := range entries {
+		from, to := entries[i].From, entries[i].To
+		if isKernelAddress(to) {
+			continue
+		}
+
+		toMapping, toVaddr := pm.findMapping(pid, nil, libpf.Address(to))
+		if !toMapping.Valid() {
+			continue
+		}
+
+		entry := ResolvedLBREntry{
+			ToELFVA:   libpf.Address(to) - toVaddr + toMapping.Value().Start,
+			ToMapping: toMapping,
+			Flags:     entries[i].Flags,
+		}
+		if !isKernelAddress(from) {
+			fromMapping, fromVaddr := pm.findMapping(pid, nil, libpf.Address(from))
+			if fromMapping.Valid() {
+				entry.FromELFVA = libpf.Address(from) - fromVaddr + fromMapping.Value().Start
+				entry.FromMapping = fromMapping
+			}
+		}
+
+		resolved = append(resolved, entry)
+	}
+	return resolved
+}
+
 // appendLBRFrames resolves each branch record's endpoints to ELF VA and appends
 // them to dst as [from, to] LBRFrame pairs, matching the eBPF capture order.
 // Entries with kernel addresses or unmapped endpoints are skipped.
@@ -458,10 +501,17 @@ func (pm *ProcessManager) HandleTrace(bpfTrace *libpf.EbpfTrace, profileType *sa
 		pm.frameCacheHit.Add(cacheHit)
 	}
 
-	// Append branch-record frames (LBR/AMD BRS) after the call-stack frames,
-	// matching the eBPF capture order.
+	// Handle branch records (LBR/AMD BRS). When an LBRHandler is configured,
+	// deliver resolved entries (with flags preserved) to the handler and keep
+	// synthetic LBRFrame entries out of trace.Frames.
 	if len(bpfTrace.LBR) > 0 {
-		pm.appendLBRFrames(pid, bpfTrace.LBR, &trace.Frames)
+		if pm.lbrHandler != nil {
+			if resolved := pm.resolveLBREntries(pid, bpfTrace.LBR); len(resolved) > 0 {
+				pm.lbrHandler(pid, libpf.Intern(bpfTrace.Comm.String()), procMeta, resolved)
+			}
+		} else {
+			pm.appendLBRFrames(pid, bpfTrace.LBR, &trace.Frames)
+		}
 	}
 
 	pm.mu.RLock()

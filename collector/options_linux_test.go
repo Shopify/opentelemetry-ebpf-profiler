@@ -17,6 +17,7 @@ import (
 
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/process"
+	pm "go.opentelemetry.io/ebpf-profiler/processmanager"
 	"go.opentelemetry.io/ebpf-profiler/reporter"
 )
 
@@ -74,6 +75,15 @@ func TestWithReporterFactory(t *testing.T) {
 		t,
 		reflect.ValueOf(reporterFactory).Pointer(),
 		reflect.ValueOf(applyOption(option).reporterFactory).Pointer())
+}
+
+func TestWithLBRHandler(t *testing.T) {
+	handler := func(_ libpf.PID, _ libpf.String, _ process.Meta, _ []pm.ResolvedLBREntry) {}
+	option := WithLBRHandler(handler)
+	require.Equal(
+		t,
+		reflect.ValueOf(handler).Pointer(),
+		reflect.ValueOf(applyOption(option).lbrHandler).Pointer())
 }
 
 func applyOption(o Option) *receiverOption {
