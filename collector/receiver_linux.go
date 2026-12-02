@@ -273,6 +273,9 @@ func (r *profilesReceiver) tracerConfig() *tracer.Config {
 		OBIProcessCtx:               cfg.OBIProcessCtx,
 		ProcessMetaEnrichers:        opts.processMetaEnrichers,
 		PIDNamespaceTranslationMode: cfg.PIDNamespaceTranslationMode,
+		EnableSWCPUClock:            cfg.EnableSWCPUClock,
+		EnableHWCPUCycles:           cfg.EnableHWCPUCycles,
+		EnableBranchSampling:        cfg.EnableBranchSampling,
 	}
 }
 

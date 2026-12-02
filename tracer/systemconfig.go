@@ -887,5 +887,44 @@ func setOriginIDs(coll *cebpf.CollectionSpec, cfg *Config, origins *originRegist
 		return fmt.Errorf("failed to set origin_id_sampling: %v", err)
 	}
 
+	if cfg.EnableHWCPUCycles {
+		hwCPUCycles, err := origins.Register(&OriginEntry{
+			Meta: &samples.TypeMetadata{
+				SampleTypes: []samples.SampleType{{
+					Type: "samples",
+					Unit: "count",
+					Period: &samples.Period{
+						Type: "cpu",
+						Unit: "cycles",
+					},
+				}},
+				AppendValues: samples.AppendFirstContextValue,
+			},
+		})
+		if err != nil {
+			return err
+		}
+		if err := coll.Variables["origin_id_hw_cpu_cycles"].Set(hwCPUCycles); err != nil {
+			return fmt.Errorf("failed to set origin_id_hw_cpu_cycles: %v", err)
+		}
+
+		if cfg.EnableBranchSampling {
+			amdBRS, err := origins.Register(&OriginEntry{
+				Meta: &samples.TypeMetadata{
+					SampleTypes: []samples.SampleType{{
+						Type: "branches",
+						Unit: "count",
+					}},
+					AppendValues: samples.AppendFirstContextValue,
+				},
+			})
+			if err != nil {
+				return err
+			}
+			if err := coll.Variables["origin_id_amd_brs"].Set(amdBRS); err != nil {
+				return fmt.Errorf("failed to set origin_id_amd_brs: %v", err)
+			}
+		}
+	}
 	return nil
 }

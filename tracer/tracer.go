@@ -25,8 +25,8 @@ import (
 	"github.com/cilium/ebpf/features"
 	"github.com/cilium/ebpf/link"
 	"github.com/elastic/go-perf"
+	"github.com/klauspost/cpuid/v2"
 	"golang.org/x/sync/errgroup"
-
 	"go.opentelemetry.io/ebpf-profiler/internal/linux"
 	"go.opentelemetry.io/ebpf-profiler/internal/log"
 	"go.opentelemetry.io/ebpf-profiler/internal/perfutil"
@@ -197,6 +197,17 @@ type Tracer struct {
 	// probabilisticThreshold holds the threshold for probabilistic profiling.
 	probabilisticThreshold uint
 
+	// enableSWCPUClock enables software cpu-clock perf events for sampling.
+	enableSWCPUClock bool
+
+	// enableHWCPUCycles enables hardware cpu-cycles perf events for sampling.
+	enableHWCPUCycles bool
+
+	// enableBranchSampling uses LBR when it's available and fallback to BRS for AMD
+	// CPU for older generation. Failure to enableBranchSampling will not terminate
+	// the profilers if we managed to attach any other events
+	enableBranchSampling bool
+
 	// customLabels validates custom label keys/values pulled from eBPF and
 	// tracks how many were dropped due to invalid UTF-8.
 	customLabels customLabelValidator
@@ -291,6 +302,14 @@ type Config struct {
 	// It supports None (disabled, default), Auto (translates recursively when kernel BTF
 	// layout is available, otherwise Exact), Exact, and Recursive (requires BTF).
 	PIDNamespaceTranslationMode PIDNamespaceTranslationMode
+	// EnableSWCPUClock enables software cpu-clock perf events for sampling.
+	EnableSWCPUClock bool
+	// EnableHWCPUCycles enables hardware cpu-cycles perf events for sampling.
+	EnableHWCPUCycles bool
+	// EnableBranchSampling uses LBR when it's available and fallback to BRS for AMD
+	// CPU for older generation. Failure to enable branch sampling will not terminate
+	// the profilers if we managed to attach any other events
+	EnableBranchSampling bool
 }
 
 // hookPoint specifies the group and name of the hooked point in the kernel.
@@ -338,6 +357,13 @@ func newTracePool() sync.Pool {
 
 // NewTracer loads eBPF code and map definitions from the ELF module at the configured path.
 func NewTracer(ctx context.Context, cfg *Config) (*Tracer, error) {
+	if !cfg.EnableSWCPUClock && !cfg.EnableHWCPUCycles {
+		// Preserve software sampling for callers using a pre-event-selection Config.
+		cfgCopy := *cfg
+		cfgCopy.EnableSWCPUClock = true
+		cfg = &cfgCopy
+	}
+
 	kernelSymbolizer, err := kallsyms.NewSymbolizer()
 	if err != nil {
 		return nil, fmt.Errorf("failed to read kernel symbols: %v", err)
@@ -401,6 +427,9 @@ func NewTracer(ctx context.Context, cfg *Config) (*Tracer, error) {
 		samplesPerSecond:       cfg.SamplesPerSecond,
 		probabilisticInterval:  cfg.ProbabilisticInterval,
 		probabilisticThreshold: cfg.ProbabilisticThreshold,
+		enableSWCPUClock:       cfg.EnableSWCPUClock,
+		enableHWCPUCycles:      cfg.EnableHWCPUCycles,
+		enableBranchSampling:   cfg.EnableBranchSampling,
 		done:                   make(chan libpf.Void),
 		origins:                origins,
 		sysConfigVars:          sysConfigVars,
@@ -555,7 +584,8 @@ func initializeMapsAndPrograms(kmod *kallsyms.Module, cfg *Config, origins *orig
 	// the probe unwinders only depend on already loaded maps. Collect the load jobs
 	// of both so that all of them are verified by the kernel concurrently.
 	var perfJobs, probeJobs []progEntry
-	perfJobs, err = perfUnwinderJobs(coll, ebpfMaps["perf_progs"], tailCallProgs)
+	perfJobs, err = perfUnwinderJobs(coll, ebpfMaps["perf_progs"], tailCallProgs,
+		cfg.EnableSWCPUClock, cfg.EnableHWCPUCycles, cfg.EnableBranchSampling)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to prepare perf eBPF programs: %v", err)
 	}
@@ -855,6 +885,13 @@ func progSpecForJob(coll *cebpf.CollectionSpec, job ProgLoaderHelper,
 ) (*cebpf.ProgramSpec, error) {
 	progSpec, ok := coll.Programs[job.Name]
 	if !ok {
+		// Allow per-program-type variants (e.g. perf_unwind_stop / kprobe_unwind_stop)
+		// when a tail-call target cannot share a single multi/ program because it uses
+		// program-type-specific helpers such as bpf_read_branch_records().
+		prefixedName := namePrefix + "_" + job.Name
+		if variant, exists := coll.Programs[prefixedName]; exists && !job.NoTailCallTarget {
+			return variant.Copy(), nil
+		}
 		return nil, fmt.Errorf("program %s does not exist", job.Name)
 	}
 	if strings.HasPrefix(progSpec.SectionName, "multi/") == job.NoTailCallTarget {
@@ -880,9 +917,10 @@ func progSpecForJob(coll *cebpf.CollectionSpec, job ProgLoaderHelper,
 // call targets. It only prepares the jobs, it does not load anything into the kernel.
 func perfUnwinderJobs(coll *cebpf.CollectionSpec, tailcallMap *cebpf.Map,
 	tailCallProgs []ProgLoaderHelper,
+	enableSWCPUClock, enableHWCPUCycles, enableBranchSampling bool,
 ) ([]progEntry, error) {
-	progs := make([]ProgLoaderHelper, len(tailCallProgs)+3)
-	copy(progs, tailCallProgs)
+	progs := make([]ProgLoaderHelper, 0, len(tailCallProgs)+5)
+	progs = append(progs, tailCallProgs...)
 
 	schedProcessFree := schedProcessFreeHookName(libpf.MapKeysToSet(coll.Programs))
 	progs = append(progs,
@@ -897,9 +935,19 @@ func perfUnwinderJobs(coll *cebpf.CollectionSpec, tailcallMap *cebpf.Map,
 			Enable:           true,
 		},
 		ProgLoaderHelper{
-			Name:             "native_tracer_entry",
+			Name:             "native_tracer_entry_sw_cpu_clock",
 			NoTailCallTarget: true,
-			Enable:           true,
+			Enable:           enableSWCPUClock,
+		},
+		ProgLoaderHelper{
+			Name:             "native_tracer_entry_hw_cpu_cycles",
+			NoTailCallTarget: true,
+			Enable:           enableHWCPUCycles,
+		},
+		ProgLoaderHelper{
+			Name:             "native_tracer_entry_amd_brs",
+			NoTailCallTarget: true,
+			Enable:           enableHWCPUCycles && enableBranchSampling,
 		})
 
 	jobs := make([]progEntry, 0, len(progs))
@@ -1393,6 +1441,20 @@ func (t *Tracer) loadBpfTrace(raw []byte) (*libpf.EbpfTrace, error) {
 		return nil, err
 	}
 
+	if lbrData, err := vd.decodeBytes(ptr.Branch_record_end, "branch record"); err != nil {
+		return nil, err
+	} else if len(lbrData) > 0 {
+		entrySize := int(unsafe.Sizeof(support.LBREntry{}))
+		n := len(lbrData) / entrySize
+		if len(lbrData)%entrySize != 0 || n > len(trace.LBRBuf) {
+			return nil, fmt.Errorf("branch record copy fail (size %d, max %d): %w",
+				len(lbrData), entrySize*len(trace.LBRBuf), errRecordUnexpectedSize)
+		}
+		src := unsafe.Slice((*support.LBREntry)(unsafe.Pointer(unsafe.SliceData(lbrData))), n)
+		trace.LBR = trace.LBRBuf[:n]
+		copy(trace.LBR, src)
+	}
+
 	goLabelData, err := vd.decodeBytes(ptr.Golang_label_end, "golang label")
 	if err != nil {
 		return nil, err
@@ -1407,6 +1469,7 @@ func (t *Tracer) loadBpfTrace(raw []byte) (*libpf.EbpfTrace, error) {
 	if len(goLabelData) > 0 {
 		trace.CustomLabels = t.customLabels.decode(goLabelData, trace.CustomLabels)
 	}
+
 	return trace, nil
 }
 
@@ -1488,17 +1551,6 @@ func terminatePerfEvents(events []*perf.Event) {
 // entry point is always the native tracer. The native tracer will determine when to invoke the
 // interpreter tracers based on address range information.
 func (t *Tracer) AttachTracer(targetCPUs []int) error {
-	tracerProg, ok := t.ebpfProgs["native_tracer_entry"]
-	if !ok {
-		return errors.New("entry program is not available")
-	}
-
-	perfAttribute := new(perf.Attr)
-	perfAttribute.SetSampleFreq(uint64(t.samplesPerSecond))
-	if err := perf.CPUClock.Configure(perfAttribute); err != nil {
-		return fmt.Errorf("failed to configure software perf event: %v", err)
-	}
-
 	onlineCPUs, err := onlineCPUsOnce()
 	if err != nil {
 		return fmt.Errorf("failed to get online cpus: %w", err)
@@ -1515,19 +1567,209 @@ func (t *Tracer) AttachTracer(targetCPUs []int) error {
 
 	events := t.perfEntrypoints.WLock()
 	defer t.perfEntrypoints.WUnlock(&events)
-	for _, id := range targetCPUs {
+
+	// Attach software cpu-clock perf events if enabled.
+	if t.enableSWCPUClock {
+		if err := t.attachPerfEvents(events, targetCPUs,
+			"native_tracer_entry_sw_cpu_clock", perf.CPUClock); err != nil {
+			terminatePerfEvents(*events)
+			return fmt.Errorf("failed to attach software cpu-clock perf events: %v", err)
+		}
+	}
+
+	// Attach hardware cpu-cycles perf events if enabled.
+	if t.enableHWCPUCycles {
+		enabledLBR, err := t.attachHWCPUCyclesPerfEvents(events, targetCPUs, t.enableBranchSampling)
+		if err != nil {
+			log.Infof("Failed to attach hardware cpu-cycles perf events: %v", err)
+			enabledLBR = false
+		}
+		if t.enableBranchSampling && !enabledLBR {
+			if err := t.attachAMDBRSPerfEvents(events, targetCPUs); err != nil {
+				log.Infof("Failed to enable AMD BRS perf events, skipping: %v", err)
+			}
+		}
+	}
+
+	return nil
+}
+
+// perfEventConfigurer is an interface for types that can configure perf attributes.
+type perfEventConfigurer interface {
+	Configure(*perf.Attr) error
+}
+
+// attachPerfEvents attaches an eBPF program to perf events on all given CPUs.
+func (t *Tracer) attachPerfEvents(events *[]*perf.Event, cpuIDs []int,
+	progName string, eventType perfEventConfigurer) error {
+	tracerProg, ok := t.ebpfProgs[progName]
+	if !ok {
+		return fmt.Errorf("entry program %q is not available", progName)
+	}
+
+	perfAttribute := new(perf.Attr)
+	perfAttribute.SetSampleFreq(uint64(t.samplesPerSecond))
+	if err := eventType.Configure(perfAttribute); err != nil {
+		return fmt.Errorf("failed to configure perf event: %v", err)
+	}
+	perfAttribute.Options.Disabled = true
+
+	evs := make([]*perf.Event, 0, len(cpuIDs))
+	for _, id := range cpuIDs {
 		perfEvent, err := perf.Open(perfAttribute, perf.AllThreads, id, nil)
 		if err != nil {
-			terminatePerfEvents(*events)
+			terminatePerfEvents(evs)
 			return fmt.Errorf("failed to attach to perf event on CPU %d: %v", id, err)
 		}
 		if err := perfEvent.SetBPF(uint32(tracerProg.FD())); err != nil {
-			terminatePerfEvents(*events)
+			terminatePerfEvents(evs)
 			return fmt.Errorf("failed to attach eBPF program to perf event: %v", err)
 		}
-		*events = append(*events, perfEvent)
+		evs = append(evs, perfEvent)
 	}
 
+	*events = append(*events, evs...)
+	return nil
+}
+
+// attachHWCPUCyclesPerfEvents attaches HW cycles events to all CPUs, optionally
+// requesting branch records from the same events.
+func (t *Tracer) attachHWCPUCyclesPerfEvents(
+	events *[]*perf.Event, cpuIDs []int, enableBranchSampling bool) (bool, error) {
+	if !enableBranchSampling {
+		return false, t.attachPerfEvents(events, cpuIDs,
+			"native_tracer_entry_hw_cpu_cycles", perf.CPUCycles)
+	}
+
+	tracerProg, ok := t.ebpfProgs["native_tracer_entry_hw_cpu_cycles"]
+	if !ok {
+		return false, errors.New(
+			"entry program \"native_tracer_entry_hw_cpu_cycles\" is not available")
+	}
+
+	baseAttr := new(perf.Attr)
+	baseAttr.SetSampleFreq(uint64(t.samplesPerSecond))
+	if err := perf.CPUCycles.Configure(baseAttr); err != nil {
+		return false, fmt.Errorf("failed to configure hardware cpu-cycles perf event: %v", err)
+	}
+	baseAttr.Options.Disabled = true
+
+	lbrAttr := *baseAttr
+	lbrAttr.SampleFormat.BranchStack = true
+	lbrAttr.BranchSampleFormat = perf.BranchSampleFormat{
+		Privilege: perf.BranchPrivilegeUser,
+		Sample:    perf.BranchSampleAny,
+	}
+
+	evs := make([]*perf.Event, 0, len(cpuIDs))
+	attachedLBR := 0
+	for _, id := range cpuIDs {
+		var (
+			perfEvent *perf.Event
+			withLBR   bool
+			err       error
+		)
+
+		// Some CPUs/kernels accept the branch-sampling perf event at open
+		// time but reject it at enable time. Probe the complete lifecycle so
+		// unsupported CPUs can fall back to plain cycles before startup.
+		perfEvent, err = perf.Open(&lbrAttr, perf.AllThreads, id, nil)
+		if err == nil {
+			if err = perfEvent.SetBPF(uint32(tracerProg.FD())); err == nil {
+				if err = perfEvent.Enable(); err == nil {
+					err = perfEvent.Disable()
+				}
+			}
+		}
+		if err == nil {
+			withLBR = true
+		} else {
+			if perfEvent != nil {
+				_ = perfEvent.Close()
+				perfEvent = nil
+			}
+			log.Infof("HW cpu-cycles: failed to attach LBR on CPU %d: %v", id, err)
+		}
+
+		if perfEvent == nil {
+			// Fall back to plain cpu-cycles without branch sampling.
+			perfEvent, err = perf.Open(baseAttr, perf.AllThreads, id, nil)
+			if err != nil {
+				terminatePerfEvents(evs)
+				return false, fmt.Errorf("HW cpu-cycles: failed to open plain event on CPU %d: %v", id, err)
+			}
+			if err := perfEvent.SetBPF(uint32(tracerProg.FD())); err != nil {
+				_ = perfEvent.Close()
+				terminatePerfEvents(evs)
+				return false, fmt.Errorf("HW cpu-cycles: failed to attach eBPF program on CPU %d: %v", id, err)
+			}
+		}
+
+		evs = append(evs, perfEvent)
+		if withLBR {
+			attachedLBR++
+		}
+	}
+	*events = append(*events, evs...)
+	return attachedLBR > 0, nil
+}
+
+// attachAMDBRSPerfEvents opens an AMD-BRS-shaped raw perf event on every
+// online CPU and attaches the native_tracer_entry_amd_brs eBPF program.
+func (t *Tracer) attachAMDBRSPerfEvents(events *[]*perf.Event, cpuIDs []int) error {
+	if !(cpuid.CPU.VendorID == cpuid.AMD && cpuid.CPU.Family == 0x19) {
+		// Zen 5 and above support LBRv2 and we should use that
+		return nil
+	}
+
+	tracerProg, ok := t.ebpfProgs["native_tracer_entry_amd_brs"]
+	if !ok {
+		return errors.New("entry program \"native_tracer_entry_amd_brs\" is not available")
+	}
+
+	perfAttribute := new(perf.Attr)
+	perfAttribute.Type = perf.RawEvent
+	// AMD BRS is exposed as a raw perf event whose `config` selects the
+	// 'RETIRED_BRANCH_INSTRUCTIONS' PMC. The kernel only honours BRS sampling
+	// when sampling by period (frequency-based sampling is rejected) and
+	// when PERF_SAMPLE_BRANCH_STACK is set.
+	//
+	// https://github.com/torvalds/linux/blob/07e27ad16399afcd693be20211b0dfae63e0615f/arch/x86/events/perf_event.h#L1453
+	perfAttribute.Config = 0xc4
+	// AMD BRS requires period-based sampling; frequency-based is rejected
+	// by the kernel. Choose a reasonably large number for this
+	perfAttribute.SetSamplePeriod(1000003)
+	// Ask the kernel to populate the branch stack on every sample so
+	// bpf_read_branch_records() in the eBPF program has data to return.
+	perfAttribute.SampleFormat.BranchStack = true
+	perfAttribute.BranchSampleFormat = perf.BranchSampleFormat{
+		Privilege: perf.BranchPrivilegeUser,
+		Sample:    perf.BranchSampleAny,
+	}
+
+	evs := make([]*perf.Event, 0, len(cpuIDs))
+	for _, id := range cpuIDs {
+		perfEvent, err := perf.Open(perfAttribute, perf.AllThreads, id, nil)
+		if err != nil {
+			terminatePerfEvents(evs)
+			return fmt.Errorf("AMD BRS: failed to attach eBPF program on CPU %d: %v", id, err)
+		}
+		// Enable here so a kernel/hardware rejection of BRS branch sampling
+		// (which can surface only at enable time as EINVAL) is caught now and
+		// reported by the caller rather than aborting EnableProfiling.
+		if err := perfEvent.Enable(); err != nil {
+			perfEvent.Close()
+			terminatePerfEvents(evs)
+			return fmt.Errorf("AMD BRS: failed to enable perf event on CPU %d: %v", id, err)
+		}
+		if err := perfEvent.SetBPF(uint32(tracerProg.FD())); err != nil {
+			perfEvent.Close()
+			terminatePerfEvents(evs)
+			return fmt.Errorf("AMD BRS: failed to attach eBPF program on CPU %d: %v", id, err)
+		}
+		evs = append(evs, perfEvent)
+	}
+	*events = append(*events, evs...)
 	return nil
 }
 

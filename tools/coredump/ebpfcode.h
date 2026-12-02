@@ -62,7 +62,7 @@ int unwind_traces(u64 id, int debug, u64 tp_base, void *ctx)
     .ret     = -2, // default to an error, trace data sending resets this
   };
   __cgo_ctx = &cgoctx;
-  int ret   = native_tracer_entry(ctx);
+  int ret   = native_tracer_entry_sw_cpu_clock(ctx);
   __cgo_ctx = 0;
   return ret ? ret : cgoctx.ret;
 }
@@ -83,7 +83,7 @@ long bpf_ringbuf_output(UNUSED void *ringbuf, void *data, UNUSED u64 size, UNUSE
 int bpf_tail_call(void *ctx, UNUSED void *map, int index)
 {
   switch (index) {
-  case PROG_UNWIND_STOP: return unwind_stop(ctx);
+  case PROG_UNWIND_STOP: return unwind_stop(ctx, false);
   case PROG_UNWIND_NATIVE: return unwind_native(ctx);
   case PROG_UNWIND_PERL: return unwind_perl(ctx);
   case PROG_UNWIND_PHP: return unwind_php(ctx);
