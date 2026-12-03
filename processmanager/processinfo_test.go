@@ -4,6 +4,7 @@ import (
 	"debug/elf"
 	"errors"
 	"fmt"
+	"io/fs"
 	"testing"
 	"unsafe"
 
@@ -14,7 +15,6 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/interpreter"
 	"go.opentelemetry.io/ebpf-profiler/libc"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
-	"go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
 	"go.opentelemetry.io/ebpf-profiler/lpm"
 	"go.opentelemetry.io/ebpf-profiler/metrics"
 	sdtypes "go.opentelemetry.io/ebpf-profiler/nativeunwind/stackdeltatypes"
@@ -104,20 +104,12 @@ func (h *testEbpfHandler) UpdateUnwindInfo(uint16, sdtypes.UnwindInfo) error {
 }
 
 func (h *testEbpfHandler) UpdateExeIDToStackDeltas(
-	host.FileID, []pmebpf.StackDeltaEBPF,
+	host.FileID, []pmebpf.StackDelta, []pmebpf.StackDeltaPageDesc, uint64,
 ) (uint16, error) {
 	return 0, nil
 }
 
 func (h *testEbpfHandler) DeleteExeIDToStackDeltas(host.FileID, uint16) error {
-	return nil
-}
-
-func (h *testEbpfHandler) UpdateStackDeltaPages(host.FileID, []uint16, uint16, uint64) error {
-	return nil
-}
-
-func (h *testEbpfHandler) DeleteStackDeltaPage(host.FileID, uint64) error {
 	return nil
 }
 
@@ -188,7 +180,7 @@ func (tp *testProcess) GetRemoteMemory() remotememory.RemoteMemory {
 	return remotememory.RemoteMemory{}
 }
 
-func (tp *testProcess) OpenMappingFile(*process.RawMapping) (process.ReadAtCloser, error) {
+func (tp *testProcess) OpenMappingFile(*process.RawMapping) (fs.File, error) {
 	return nil, errors.New("not implemented")
 }
 
@@ -204,7 +196,7 @@ func (tp *testProcess) Close() error {
 	return nil
 }
 
-func (tp *testProcess) OpenELF(string) (*pfelf.File, error) {
+func (tp *testProcess) Open(string) (fs.File, error) {
 	return nil, errors.New("not implemented")
 }
 
@@ -586,7 +578,8 @@ func TestSynchronizeProcessRunEnrichers(t *testing.T) {
 	// Process first seen: gather and enrich metadata.
 	pm.SynchronizeProcess(&testProcess{pid: pid, exe: libpf.Intern("foobar")})
 	require.Equal(1, enricherCalls)
-	require.Equal("foobar", pm.metaForPID(pid).ExtraMeta[key])
+	meta, _ := pm.metaForPID(pid)
+	require.Equal("foobar", meta.ExtraMeta[key])
 
 	// Unchanged executable: don't refetch metadata, don't enrich.
 	pm.SynchronizeProcess(&testProcess{pid: pid, exe: libpf.Intern("foobar")})
@@ -595,5 +588,6 @@ func TestSynchronizeProcessRunEnrichers(t *testing.T) {
 	// Executable changed: refetch metadata and enrich.
 	pm.SynchronizeProcess(&testProcess{pid: pid, exe: libpf.Intern("foobarbaz")})
 	require.Equal(2, enricherCalls)
-	require.Equal("foobarbaz", pm.metaForPID(pid).ExtraMeta[key])
+	meta, _ = pm.metaForPID(pid)
+	require.Equal("foobarbaz", meta.ExtraMeta[key])
 }

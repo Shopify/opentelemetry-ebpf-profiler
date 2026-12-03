@@ -19,6 +19,7 @@ package uprobe // import "go.opentelemetry.io/ebpf-profiler/probes/uprobe"
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -27,6 +28,7 @@ import (
 	"github.com/cilium/ebpf/link"
 
 	"go.opentelemetry.io/ebpf-profiler/libpf"
+	"go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
 	"go.opentelemetry.io/ebpf-profiler/process"
 	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 	"go.opentelemetry.io/ebpf-profiler/tracer"
@@ -57,8 +59,9 @@ type probe struct {
 	// prog is the shared eBPF program loaded once in Load, reused across Attach calls.
 	prog *cebpf.Program
 
-	mu    sync.Mutex
-	links map[libpf.PID][]link.Link
+	mu       sync.Mutex
+	unloaded bool
+	links    map[libpf.PID][]link.Link
 }
 
 func (p *probe) String() string {
@@ -80,9 +83,11 @@ func New(cfg Config) (tracer.Probe, error) {
 // the probe as a per-process attacher so that SynchronizeProcess drives per-PID
 // attachment rather than a single system-wide link.
 func (p *probe) Load(_ context.Context, reg tracer.ProbeRegistrar, probeCtx *tracer.ProbeContext) error {
-	originID, err := reg.Register(&samples.TypeMetadata{
-		SampleType: "events",
-		SampleUnit: "count",
+	originID, err := reg.Register(&tracer.OriginEntry{
+		Meta: &samples.TypeMetadata{
+			SampleTypes:  []samples.SampleType{{Type: "events", Unit: "count"}},
+			AppendValues: samples.AppendFirstContextValue,
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("registering probe origin: %w", err)
@@ -127,7 +132,11 @@ func (p *probe) Load(_ context.Context, reg tracer.ProbeRegistrar, probeCtx *tra
 	p.prog = prog
 
 	// Register for per-process callbacks instead of a global link.
-	probeCtx.AddAttacher(p)
+	if err := probeCtx.AddAttacher(p); err != nil {
+		_ = p.prog.Close()
+		p.prog = nil
+		return fmt.Errorf("registering process attacher: %w", err)
+	}
 	return nil
 }
 
@@ -139,7 +148,9 @@ func (p *probe) Match(_ process.Process, mapping *process.RawMapping) bool {
 
 // Attach implements processmanager.ProbeAttacher. Opens a PID-restricted uprobe
 // for the given process and stores the link for later cleanup.
-func (p *probe) Attach(pr process.Process, mapping *process.RawMapping) error {
+func (p *probe) Attach(pr process.Process, mapping *process.RawMapping,
+	_ libpf.FileID, _ *pfelf.Reference,
+) error {
 	pid := pr.PID()
 	mappingFile, err := pr.OpenMappingFile(mapping)
 	if err != nil {
@@ -164,6 +175,11 @@ func (p *probe) Attach(pr process.Process, mapping *process.RawMapping) error {
 	}
 
 	p.mu.Lock()
+	if p.unloaded {
+		p.mu.Unlock()
+		// closing link due to unloaded probe
+		return lnk.Close()
+	}
 	p.links[pid] = append(p.links[pid], lnk)
 	p.mu.Unlock()
 	return nil
@@ -180,4 +196,19 @@ func (p *probe) Detach(pid libpf.PID) {
 	for _, lnk := range links {
 		lnk.Close()
 	}
+}
+
+func (p *probe) Unload() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.unloaded = true
+	var unloadErrs error
+	for pid, pidLinks := range p.links {
+		for _, lnk := range pidLinks {
+			unloadErrs = errors.Join(unloadErrs, lnk.Close())
+		}
+		delete(p.links, pid)
+	}
+
+	return unloadErrs
 }

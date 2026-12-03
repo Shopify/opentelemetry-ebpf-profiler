@@ -33,6 +33,7 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/reporter"
 	"go.opentelemetry.io/ebpf-profiler/successfailurecounter"
 	"go.opentelemetry.io/ebpf-profiler/support"
+	"go.opentelemetry.io/ebpf-profiler/tls"
 	"go.opentelemetry.io/ebpf-profiler/util"
 )
 
@@ -58,6 +59,14 @@ const (
 	// RUBY_T_ARRAY
 	// https://github.com/ruby/ruby/blob/c149708018135595b2c19c5f74baf9475674f394/include/ruby/internal/value_type.h#L119
 	rubyTArray = 0x7
+
+	// RUBY_T_DATA
+	// https://github.com/Shopify/ruby/blob/a68e42cfad16857e146d27044c9116cd4bae950b/include/ruby/internal/value_type.h#L127
+	rubyTData = 0xc
+
+	// TYPED_DATA_EMBEDDED, stored in the low bit of RTypedData.type
+	// https://github.com/Shopify/ruby/blob/a68e42cfad16857e146d27044c9116cd4bae950b/include/ruby/internal/core/rtypeddata.h#L115
+	typedDataEmbedded = 1
 
 	// RUBY_T_MASK
 	// https://github.com/ruby/ruby/blob/c149708018135595b2c19c5f74baf9475674f394/include/ruby/internal/value_type.h#L142
@@ -128,19 +137,12 @@ type rubyData struct {
 	// eBPF program to build ruby backtraces.
 	currentCtxPtr libpf.Address
 
-	// Address to the ruby_current_ec variable in TLS, as an offset from tpbase
-	currentEcTpBaseTlsOffset libpf.Address
+	// How ruby_current_ec is accessed in TLS, nil when it was not resolved.
+	tlsEC *tls.Var
 
-	// For statically-linked ruby, the direct TP-relative offset to ruby_current_ec
-	// extracted from disassembly of rb_current_ec_noinline
-	staticTLSOffset int64
-
-	// For DTV-based TLS access: offset of ruby_current_ec within its TLS block
-	currentEcTlsOffset libpf.Address
-
-	// For DTV-based TLS access: ELF offset where the TLS module ID is stored
-	// (from DTPMOD64 relocation, the actual module ID is written by the linker at load time)
-	tlsModuleIdOffset libpf.Address
+	// Address of rb_zjit_entry. The eBPF program reads it on every stack walk
+	// because ZJIT can be enabled after the profiler attached.
+	zjitEntryAddr libpf.Address
 
 	// Address to global symbols, for id to string mappings
 	globalSymbolsAddr libpf.Address
@@ -174,7 +176,7 @@ type rubyData struct {
 
 		// https://github.com/ruby/ruby/blob/v3_4_5/vm_core.h#L1108
 		thread_struct struct {
-			vm uint8
+			vm, ractor uint8
 		}
 
 		// https://github.com/ruby/ruby/blob/v3_4_5/vm_core.h#L666
@@ -261,7 +263,7 @@ type rubyData struct {
 		// rb_ractor_struct
 		// https://github.com/ruby/ruby/blob/5ce0d2aa354eb996cb3ca9bb944f880ff6acfd57/ractor_core.h#L82
 		rb_ractor_struct struct {
-			running_ec uint16
+			running_ec, objspace uint16
 		}
 
 		// rb_callable_method_entry_struct
@@ -299,6 +301,28 @@ type rubyData struct {
 		rb_symbols_t struct {
 			ids uint8
 		}
+
+		// Since Ruby 4.1, rb_symbols_t.ids is a TypedData id_entry_dir whose
+		// entries are TypedData buckets wrapping rb_darray(struct sym_id_entry).
+		// https://github.com/Shopify/ruby/blob/a68e42cfad16857e146d27044c9116cd4bae950b/include/ruby/internal/core/rtypeddata.h#L393
+		rtypeddata_struct struct {
+			data_type, data, size_of_rtypeddata uint8
+		}
+
+		// https://github.com/Shopify/ruby/blob/a68e42cfad16857e146d27044c9116cd4bae950b/symbol.c#L217
+		id_entry_dir_struct struct {
+			capa, entries uint8
+		}
+
+		// https://github.com/Shopify/ruby/blob/a68e42cfad16857e146d27044c9116cd4bae950b/darray.h#L112
+		rb_darray_struct struct {
+			size, data uint8
+		}
+
+		// https://github.com/Shopify/ruby/blob/a68e42cfad16857e146d27044c9116cd4bae950b/symbol.c#L160
+		sym_id_entry_struct struct {
+			str, size_of_sym_id_entry uint8
+		}
 	}
 }
 
@@ -314,31 +338,19 @@ func (r *rubyData) String() string {
 func (r *rubyData) Attach(ebpf interpreter.EbpfHandler, pid libpf.PID, bias libpf.Address,
 	rm remotememory.RemoteMemory,
 ) (interpreter.Instance, error) {
-	var tlsOffset int64
-	if r.staticTLSOffset != 0 {
-		// For statically-linked ruby, use the direct TP-relative offset
-		// extracted from disassembly of rb_current_ec_noinline.
-		tlsOffset = r.staticTLSOffset
-	} else if r.currentEcTpBaseTlsOffset != 0 {
-		// Read TLS offset from the TLS descriptor.
-		tlsOffset = int64(rm.Uint64(bias + r.currentEcTpBaseTlsOffset + 8))
-	}
-
-	// For DTV-based access: read the actual module ID from process memory.
-	// The linker writes the module ID at the relocation offset at load time.
-	var modID uint32
-	if r.tlsModuleIdOffset != 0 {
-		modID = uint32(rm.Uint64(bias + r.tlsModuleIdOffset))
-		log.Debugf("Ruby TLS module ID: %d", modID)
+	var tlsEC support.TLSVarInfo
+	var pendingEC *tls.VarLocation
+	// Leaving these unset falls back to the ractor and global branches, which
+	// still yield frames, unlike a failed attach.
+	if r.tlsEC != nil {
+		var err error
+		if tlsEC, pendingEC, err = r.tlsEC.Locate(rm, bias); err != nil {
+			log.Debugf("Ruby PID %d: ruby_current_ec not located: %v", pid, err)
+		}
 	}
 
 	cdata := support.RubyProcInfo{
-		Version: r.version,
-
-		Current_ctx_ptr:              uint64(r.currentCtxPtr + bias),
-		Current_ec_tpbase_tls_offset: tlsOffset,
-		Current_ec_tls_offset:        uint64(r.currentEcTlsOffset),
-		Tls_module_id:                modID,
+		Tls_ec: tlsEC,
 
 		Vm_stack:      r.vmStructs.execution_context_struct.vm_stack,
 		Vm_stack_size: r.vmStructs.execution_context_struct.vm_stack_size,
@@ -350,9 +362,13 @@ func (r *rubyData) Attach(ebpf interpreter.EbpfHandler, pid libpf.PID, bias libp
 		Size_of_control_frame_struct: r.vmStructs.control_frame_struct.size_of_control_frame_struct,
 		Thread_ptr:                   r.vmStructs.execution_context_struct.thread_ptr,
 
-		Thread_vm:    r.vmStructs.thread_struct.vm,
-		Has_objspace: r.hasObjspace,
-		Vm_objspace:  r.vmStructs.vm_struct.gc_objspace,
+		Thread_vm:        r.vmStructs.thread_struct.vm,
+		Thread_ractor:    r.vmStructs.thread_struct.ractor,
+		Has_objspace:     r.hasObjspace,
+		No_native_resume: r.version < rubyVersion(2, 6, 0),
+		Is_ruby_41:       r.version >= rubyVersion(4, 1, 0),
+		Vm_objspace:      r.vmStructs.vm_struct.gc_objspace,
+		Ractor_objspace:  r.vmStructs.rb_ractor_struct.objspace,
 
 		Objspace_flags:         r.vmStructs.objspace.flags,
 		Objspace_size_of_flags: r.vmStructs.objspace.size_of_flags,
@@ -363,6 +379,12 @@ func (r *rubyData) Attach(ebpf interpreter.EbpfHandler, pid libpf.PID, bias libp
 		Size_of_value: r.vmStructs.size_of_value,
 
 		Running_ec: r.vmStructs.rb_ractor_struct.running_ec,
+	}
+	if r.currentCtxPtr != 0 {
+		cdata.Current_ctx_ptr = uint64(r.currentCtxPtr + bias)
+	}
+	if r.zjitEntryAddr != 0 {
+		cdata.Zjit_entry_addr = uint64(r.zjitEntryAddr + bias)
 	}
 
 	if err := ebpf.UpdateProcData(libpf.Ruby, pid, unsafe.Pointer(&cdata)); err != nil {
@@ -379,6 +401,7 @@ func (r *rubyData) Attach(ebpf interpreter.EbpfHandler, pid libpf.PID, bias libp
 		r:                 r,
 		rm:                rm,
 		procInfo:          &cdata,
+		pendingEC:         pendingEC,
 		globalSymbolsAddr: r.globalSymbolsAddr + bias,
 		addrToString:      addrToString,
 		prefixes:          make(map[lpm.Prefix]uint32),
@@ -416,11 +439,12 @@ type rubyIseq struct {
 type rubyInstance struct {
 	interpreter.InstanceStubs
 
-	// procInfo stores the eBPF proc data for re-insertion when UpdateLibcInfo provides DTVInfo
+	// procInfo stores the eBPF proc data for re-insertion when UpdateLibcInfo provides the DTV
 	procInfo *support.RubyProcInfo
 
-	// dtvInfoInserted tracks whether we have already updated procInfo with DTVInfo
-	dtvInfoInserted bool
+	// pendingEC is the location of ruby_current_ec while it is waiting for the
+	// DTV layout, nil once described or when there is nothing to wait for.
+	pendingEC *tls.VarLocation
 
 	// Ruby symbolization metrics
 	successCount atomic.Uint64
@@ -472,29 +496,29 @@ func (r *rubyInstance) UsesAnonymousMappings() bool {
 	return true
 }
 
-// UpdateLibcInfo is called when libc introspection data becomes available.
-// Ruby uses this to receive DTVInfo for DTV-based TLS access to ruby_current_ec
-// when TLSDESC relocations are unavailable.
+// UpdateLibcInfo is called when libc introspection data becomes available. Ruby
+// uses it to complete a ruby_current_ec in dynamic TLS, which needs the DTV
+// layout the C library defines.
 func (r *rubyInstance) UpdateLibcInfo(ebpf interpreter.EbpfHandler, pid libpf.PID,
 	libcInfo libc.LibcInfo) error {
-	// Only need DTVInfo if we're using DTV-based access (have a module ID but no TLSDESC offset)
-	if r.procInfo.Tls_module_id == 0 {
+	if r.pendingEC == nil {
 		return nil
 	}
 	if !libcInfo.HasDTVInfo() {
-		// DTV info not available yet (may arrive from a different DSO)
-		return nil
-	}
-	if r.dtvInfoInserted {
+		// May still arrive from a different DSO.
 		return nil
 	}
 
-	r.procInfo.Dtv_info = libcInfo.DTVInfo
+	info, err := r.pendingEC.VarInfo(libcInfo.DTVInfo)
+	if err != nil {
+		return err
+	}
+	r.procInfo.Tls_ec = info
 	if err := ebpf.UpdateProcData(libpf.Ruby, pid, unsafe.Pointer(r.procInfo)); err != nil {
 		return err
 	}
-	r.dtvInfoInserted = true
-	log.Debugf("Ruby: updated proc data with DTVInfo (offset=%d, multiplier=%d)",
+	r.pendingEC = nil
+	log.Debugf("Ruby: located ruby_current_ec via the DTV (offset=%d, multiplier=%d)",
 		libcInfo.DTVInfo.Offset, libcInfo.DTVInfo.Multiplier)
 	return nil
 }
@@ -876,7 +900,11 @@ func (r *rubyInstance) readClassName(classAddr libpf.Address) (libpf.String, boo
 
 	// Read the rbasic + rclass_ext + classpath + value to buffer entire object + classpath pointer
 	// do one large, buffered read rather than many small reads.
-	dataBytes := make([]byte, r.r.vmStructs.rclass_and_rb_classext_t.classext+r.r.vmStructs.rb_classext_struct.classpath+r.r.vmStructs.size_of_value)
+	// Since Ruby 4.1 classpath precedes attached_object, so size the buffer by
+	// whichever field comes last; otherwise singleton classes lose their names.
+	lastField := max(r.r.vmStructs.rb_classext_struct.classpath,
+		r.r.vmStructs.rb_classext_struct.as_singleton_class_attached_object)
+	dataBytes := make([]byte, r.r.vmStructs.rclass_and_rb_classext_t.classext+lastField+r.r.vmStructs.size_of_value)
 	if err := r.rm.Read(classAddr, dataBytes); err != nil {
 		return classPath, singleton, err
 	}
@@ -943,6 +971,10 @@ func (r *rubyInstance) id2str(originalId uint64) (libpf.String, error) {
 		}
 	}
 
+	if r.r.version >= rubyVersion(4, 1, 0) {
+		return r.id2strTypedData(serial)
+	}
+
 	ids := r.rm.Ptr(r.globalSymbolsAddr + libpf.Address(vms.rb_symbols_t.ids))
 	idx := serial / idEntryUnit
 
@@ -993,6 +1025,57 @@ func (r *rubyInstance) id2str(originalId uint64) (libpf.String, error) {
 	return symbolName, err
 }
 
+// readTypedDataPtr returns the struct wrapped by a T_DATA object, honoring
+// embedded TypedData like RTYPEDDATA_GET_DATA.
+// https://github.com/Shopify/ruby/blob/a68e42cfad16857e146d27044c9116cd4bae950b/include/ruby/internal/core/rtypeddata.h#L628
+func (r *rubyInstance) readTypedDataPtr(object libpf.Address) (libpf.Address, error) {
+	vms := &r.r.vmStructs
+	data := make([]byte, vms.rtypeddata_struct.size_of_rtypeddata)
+	if err := r.rm.Read(object, data); err != nil {
+		return 0, fmt.Errorf("failed to read TypedData at 0x%x: %v", object, err)
+	}
+	if npsr.Uint64(data, uint(vms.rbasic_struct.flags))&rubyTMask != rubyTData {
+		return 0, fmt.Errorf("object at 0x%x is not T_DATA", object)
+	}
+	if npsr.Uint64(data, uint(vms.rtypeddata_struct.data_type))&typedDataEmbedded != 0 {
+		return object + libpf.Address(vms.rtypeddata_struct.data), nil
+	}
+	if ptr := npsr.Ptr(data, uint(vms.rtypeddata_struct.data)); ptr != 0 {
+		return ptr, nil
+	}
+	return 0, fmt.Errorf("TypedData at 0x%x has no data", object)
+}
+
+// id2strTypedData mimics get_id_serial_entry for Ruby 4.1+, where the global
+// id table is a TypedData directory of TypedData rb_darray buckets.
+// https://github.com/Shopify/ruby/blob/a68e42cfad16857e146d27044c9116cd4bae950b/symbol.c#L864
+func (r *rubyInstance) id2strTypedData(serial uint64) (libpf.String, error) {
+	vms := &r.r.vmStructs
+	if serial == 0 {
+		return libpf.NullString, errors.New("invalid symbol serial 0")
+	}
+	dir, err := r.readTypedDataPtr(r.rm.Ptr(r.globalSymbolsAddr + libpf.Address(vms.rb_symbols_t.ids)))
+	if err != nil {
+		return libpf.NullString, err
+	}
+	idx := serial / idEntryUnit
+	if capa := r.rm.Uint64(dir + libpf.Address(vms.id_entry_dir_struct.capa)); idx >= capa {
+		return libpf.NullString, fmt.Errorf("invalid idx %d, directory capacity %d", idx, capa)
+	}
+	entries := r.rm.Ptr(dir + libpf.Address(vms.id_entry_dir_struct.entries))
+	bucket, err := r.readTypedDataPtr(r.rm.Ptr(entries + libpf.Address(idx*uint64(vms.size_of_value))))
+	if err != nil {
+		return libpf.NullString, err
+	}
+	pos := serial % idEntryUnit
+	if size := r.rm.Uint64(bucket + libpf.Address(vms.rb_darray_struct.size)); pos >= size {
+		return libpf.NullString, fmt.Errorf("invalid position %d, bucket size %d", pos, size)
+	}
+	entry := uint64(vms.rb_darray_struct.data) + pos*uint64(vms.sym_id_entry_struct.size_of_sym_id_entry)
+	stringPtr := r.rm.Ptr(bucket + libpf.Address(entry+uint64(vms.sym_id_entry_struct.str)))
+	return r.getStringCached(stringPtr, r.readRubyString)
+}
+
 func (r *rubyInstance) readIseqBody(iseqBody, pc libpf.Address, frameAddrType uint8) (*rubyIseq, error) {
 	vms := &r.r.vmStructs
 
@@ -1015,18 +1098,35 @@ func (r *rubyInstance) readIseqBody(iseqBody, pc libpf.Address, frameAddrType ui
 		return &rubyIseq{}, err
 	}
 
-	iseqBaseLabelPtr := npsr.Ptr(dataBytes, uint(vms.iseq_location_struct.base_label))
+	// Body used for for qualified method label is indirect, need to do: iseq body -> local iseq -> iseq body
+	// https://github.com/ruby/ruby/blob/v3_4_5/vm_backtrace.c#L1943
+	// https://github.com/ruby/ruby/blob/v3_4_5/iseq.c#L1426
+	localIseqPtr := r.rm.Ptr(iseqBody + libpf.Address(vms.iseq_constant_body.local_iseq))
+	var iseqLocalBody libpf.Address
+	if localIseqPtr != 0 {
+		iseqLocalBody = r.rm.Ptr(localIseqPtr + libpf.Address(vms.iseq_struct.body))
+	}
+
+	baseLabelOffset := vms.iseq_location_struct.base_label
+	var iseqBaseLabelPtr libpf.Address
+	if r.r.version >= rubyVersion(4, 1, 0) {
+		// Ruby 4.1 removed location.base_label; like rb_iseq_base_label(), use the
+		// local iseq's label, or this iseq's own label when it has no local iseq.
+		// https://github.com/Shopify/ruby/blob/a68e42cfad16857e146d27044c9116cd4bae950b/iseq.c#L1619
+		baseLabelOffset = vms.iseq_location_struct.label
+		iseqBaseLabelPtr = iseqLabelPtr
+		if localIseqPtr != 0 {
+			iseqBaseLabelPtr = r.rm.Ptr(iseqLocalBody +
+				libpf.Address(vms.iseq_constant_body.location+baseLabelOffset))
+		}
+	} else {
+		iseqBaseLabelPtr = npsr.Ptr(dataBytes, uint(baseLabelOffset))
+	}
 	iseqBaseLabel, err := r.getStringCached(iseqBaseLabelPtr, r.readRubyString)
 	if err != nil {
 		log.Debugf("Failed to get source base label (iseq@0x%08x) %d, %v", iseqBody, frameAddrType, err)
 		return &rubyIseq{}, err
 	}
-
-	// Body used for for qualified method label is indirect, need to do: iseq body -> local iseq -> iseq body
-	// https://github.com/ruby/ruby/blob/v3_4_5/vm_backtrace.c#L1943
-	// https://github.com/ruby/ruby/blob/v3_4_5/iseq.c#L1426
-	localIseqPtr := r.rm.Ptr(iseqBody + libpf.Address(vms.iseq_constant_body.local_iseq))
-	iseqLocalBody := r.rm.Ptr(localIseqPtr + libpf.Address(vms.iseq_struct.body))
 
 	// Check iseq body type to see if it is a method before trying to read it
 	// https://github.com/ruby/ruby/blob/v3_4_5/iseq.c#L1428-L1430
@@ -1035,7 +1135,7 @@ func (r *rubyInstance) readIseqBody(iseqBody, pc libpf.Address, frameAddrType ui
 	var methodName libpf.String
 	if iseqType == iseqTypeMethod {
 		methodNamePtr := r.rm.Ptr(iseqLocalBody +
-			libpf.Address(vms.iseq_constant_body.location+vms.iseq_location_struct.base_label))
+			libpf.Address(vms.iseq_constant_body.location+baseLabelOffset))
 		methodName, err = r.getStringCached(methodNamePtr, r.readRubyString)
 		if err != nil {
 			log.Debugf("Unable to find local method name on iseq method (%d) (iseq@0x%08x) %v", iseqType, iseqBody, err)
@@ -1456,11 +1556,34 @@ func determineRubyVersion(ef *pfelf.File) (uint32, error) {
 	return rubyVersion(uint32(major), uint32(minor), uint32(release)), nil
 }
 
-func GetLoader(_ Config) interpreter.Loader {
-	return loader
+const ruby405PShopifyRevision = "21a2595676"
+
+// rubyUses406Layout reports whether a Ruby 4.0 binary contains the two layout
+// changes released in 4.0.6. Shopify's transitional 4.0.5-pshopify3 build is
+// cut from ruby/ruby@21a2595676 and therefore contains both changes despite its
+// older version string. ruby_description is an exported, on-disk symbol, unlike
+// the pshopify branch suffix which is present only in DWARF.
+func rubyUses406Layout(version uint32, description string) bool {
+	if version >= rubyVersion(4, 0, 6) {
+		return true
+	}
+	return version == rubyVersion(4, 0, 5) &&
+		strings.Contains(description, " revision "+ruby405PShopifyRevision+")")
 }
 
-func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpreter.Data, error) {
+func GetLoader(cfg Config) interpreter.Loader {
+	return interpreter.NewLoader(
+		func(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpreter.Data, error) {
+			return loader(ebpf, info, cfg)
+		},
+		[]interpreter.InterpreterResource{
+			{MapName: BPFMapName, ProgID: uint32(support.ProgUnwindRuby), ProgName: "unwind_ruby"},
+		})
+}
+
+func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo,
+	cfg Config,
+) (interpreter.Data, error) {
 	isBinRuby := binRubyRegex.MatchString(info.FileName())
 	if !libRubyRegex.MatchString(info.FileName()) && !isBinRuby {
 		return nil, nil
@@ -1476,14 +1599,25 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpr
 		return nil, err
 	}
 
+	var description string
+	if version == rubyVersion(4, 0, 5) {
+		if _, memory, descriptionErr := ef.SymbolData("ruby_description", 128); descriptionErr == nil {
+			description = strings.TrimRight(pfunsafe.ToString(memory), "\x00")
+		}
+	}
+	usesRuby406Layout := rubyUses406Layout(version, description)
+	if version < rubyVersion(4, 0, 6) && usesRuby406Layout {
+		log.Debugf("Ruby %s uses backported 4.0.6 VM layout", description)
+	}
+
 	// Reason for lowest supported version:
 	// - Ruby 2.5 is still commonly used at time of writing this code.
 	//   https://www.jetbrains.com/lp/devecosystem-2020/ruby/
-	// Reason for maximum supported version 4.0.x:
-	// - Ruby 4.0 was released December 2025 with ZJIT and redesigned Ractor Port API
-	minVer, maxVer := rubyVersion(2, 5, 0), rubyVersion(4, 1, 0)
+	// Reason for maximum supported version 4.1.x:
+	// - Ruby 4.1 layouts were measured on Shopify/ruby a68e42cf (4.1.0dev); 4.2 is unverified.
+	minVer, maxVer := rubyVersion(2, 5, 0), rubyVersion(4, 2, 0)
 	if version < minVer || version >= maxVer {
-		return nil, fmt.Errorf("unsupported Ruby %d.%d.%d (need >= %d.%d.%d and <= %d.%d.%d)",
+		return nil, fmt.Errorf("unsupported Ruby %d.%d.%d (need >= %d.%d.%d and < %d.%d.%d)",
 			(version>>16)&0xff, (version>>8)&0xff, version&0xff,
 			(minVer>>16)&0xff, (minVer>>8)&0xff, minVer&0xff,
 			(maxVer>>16)&0xff, (maxVer>>8)&0xff, maxVer&0xff)
@@ -1504,7 +1638,6 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpr
 	}
 
 	var globalSymbols libpf.SymbolValue
-	var currentEcTpBaseTlsOffset libpf.Address
 	var interpRanges []util.Range
 
 	globalSymbolsName := libpf.SymbolName("ruby_global_symbols")
@@ -1520,10 +1653,8 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpr
 		interpSymbolName = libpf.SymbolName("ruby_exec_node")
 	}
 
-	rubyCurrentEcTlsSymbol := "ruby_current_ec"
-	var currentEcSymbolAddress libpf.SymbolValue
-
-	currentEcSymbolName := libpf.SymbolName(rubyCurrentEcTlsSymbol)
+	currentEcSymbolName := libpf.SymbolName("ruby_current_ec")
+	var currentEcSym *libpf.Symbol
 
 	log.Debugf("Ruby %d.%d.%d detected, looking for currentCtxPtr=%q, currentEcSymbol=%q",
 		(version>>16)&0xff, (version>>8)&0xff, version&0xff, currentCtxSymbol, currentEcSymbolName)
@@ -1548,12 +1679,21 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpr
 		log.Debugf("Direct lookup of %v failed: %v, will try fallback", globalSymbolsName, err)
 	}
 
+	// A stripped libruby keeps an exported ruby_current_ec in .dynsym, which
+	// this reaches and the .symtab-only VisitSymbols below does not.
+	currentEcSym, err = ef.LookupSymbol(currentEcSymbolName)
+	if err != nil {
+		log.Debugf("Direct lookup of %v failed: %v, will try fallback", currentEcSymbolName, err)
+		currentEcSym = nil
+	}
+
 	if err = ef.VisitSymbols(func(s libpf.Symbol) bool {
-		if len(interpRanges) > 0 && currentEcSymbolAddress != 0 && currentCtxPtr != 0 && globalSymbols != libpf.SymbolValueInvalid {
+		if len(interpRanges) > 0 && currentEcSym != nil && currentCtxPtr != 0 && globalSymbols != libpf.SymbolValueInvalid {
 			return false
 		}
-		if s.Name == currentEcSymbolName {
-			currentEcSymbolAddress = s.Address
+		if currentEcSym == nil && s.Name == currentEcSymbolName {
+			sym := s
+			currentEcSym = &sym
 		}
 		if s.Name == currentCtxSymbol {
 			currentCtxPtr = s.Address
@@ -1572,57 +1712,31 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpr
 		log.Debugf("failed to visit symbols: %v", err)
 	}
 
-	// NOTE for ruby 3.3.0+, if ruby is stripped, we have no way of locating
-	// ruby_current_ec TLS symbol.
-	// We could potentially add a fallback for this in the future, but for now
-	// only unstripped ruby is supported. Many distro supplied rubies are stripped.
-	if err = ef.VisitTLSRelocations(func(r pfelf.ElfReloc, symName string) bool {
-		if symName == rubyCurrentEcTlsSymbol ||
-			libpf.SymbolValue(r.Addend) == currentEcSymbolAddress {
-			currentEcTpBaseTlsOffset = libpf.Address(r.Off)
-			return false
-		}
-		return true
-	}); err != nil {
-		log.Debugf("failed to locate TLS descriptor: %v", err)
-	}
-
-	// For statically-linked ruby, extract the direct TP-relative offset from
-	// rb_current_ec_noinline disassembly. This is the same pattern Python 3.13+
-	// uses for _PyThreadState_GetCurrent.
-	var staticTLSOffset int64
-	if isBinRuby {
-		offset, ecErr := extractEcTLSOffset(ef)
-		if ecErr != nil {
-			log.Debugf("failed to extract EC TLS offset for static ruby: %v", ecErr)
+	// A stripped build still works when ruby_current_ec is exported. One that
+	// keeps it local does not: its offset within the TLS block then lives
+	// nowhere but .symtab, and the relocations reaching it carry no symbol.
+	var tlsEC *tls.Var
+	if currentEcSym != nil && !cfg.DisableTLS {
+		v, resolveErr := tls.Resolve(ef, currentEcSym)
+		if resolveErr != nil {
+			log.Debugf("failed to resolve %v: %v", currentEcSymbolName, resolveErr)
 		} else {
-			staticTLSOffset = offset
+			tlsEC = &v
 		}
 	}
-
-	// Look for DTPMOD64 relocation to find the TLS module ID offset.
-	// This is used for DTV-based TLS access when TLSDESC is unavailable.
-	var tlsModuleIdOffset libpf.Address
-	if err = ef.VisitRelocations(func(r pfelf.ElfReloc, _ string) bool {
-		log.Debugf("Found DTPMOD64 relocation at offset %x", r.Off)
-		tlsModuleIdOffset = libpf.Address(r.Off)
-		return false
-	}, pfelf.RelDTPMOD64); err != nil {
-		log.Debugf("failed to find DTPMOD64 relocation: %v", err)
+	if cfg.DisableECFallback {
+		currentCtxPtr = 0
 	}
 
-	log.Debugf("Discovered EC tls tpbase offset %x, static tls offset %d, dtpmod offset %x, fallback ctx %x, interp ranges: %v, global symbols: %x",
-		currentEcTpBaseTlsOffset, staticTLSOffset, tlsModuleIdOffset, currentCtxPtr, interpRanges, globalSymbols)
+	log.Debugf("Discovered EC %v, fallback ctx %x, interp ranges: %v, global symbols: %x",
+		tlsEC, currentCtxPtr, interpRanges, globalSymbols)
 
 	rid := &rubyData{
-		version:                  version,
-		currentEcTpBaseTlsOffset: libpf.Address(currentEcTpBaseTlsOffset),
-		staticTLSOffset:          staticTLSOffset,
-		currentEcTlsOffset:       libpf.Address(currentEcSymbolAddress),
-		tlsModuleIdOffset:        tlsModuleIdOffset,
-		currentCtxPtr:            libpf.Address(currentCtxPtr),
-		hasGlobalSymbols:         globalSymbols != 0,
-		globalSymbolsAddr:        libpf.Address(globalSymbols),
+		version:           version,
+		tlsEC:             tlsEC,
+		currentCtxPtr:     libpf.Address(currentCtxPtr),
+		hasGlobalSymbols:  globalSymbols != 0,
+		globalSymbolsAddr: libpf.Address(globalSymbols),
 	}
 
 	vms := &rid.vmStructs
@@ -1643,6 +1757,15 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpr
 		vms.rclass_and_rb_classext_t.classext = 24
 		vms.rb_classext_struct.as_singleton_class_attached_object = 112
 		vms.rb_classext_struct.classpath = 128
+	case version >= rubyVersion(4, 1, 0):
+		// Ruby 4.1 moved classpath ahead of the singleton attached_object.
+		// https://github.com/Shopify/ruby/blob/a68e42cfad16857e146d27044c9116cd4bae950b/internal/class.h
+		rid.hasClassPath = true
+		rid.rubyFlSingleton = libpf.Address(RUBY_FL_USER1)
+
+		vms.rclass_and_rb_classext_t.classext = 24
+		vms.rb_classext_struct.as_singleton_class_attached_object = 104
+		vms.rb_classext_struct.classpath = 24
 	default:
 		rid.hasClassPath = true
 		rid.rubyFlSingleton = libpf.Address(RUBY_FL_USER1)
@@ -1666,7 +1789,7 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpr
 	case version < rubyVersion(4, 1, 0):
 		rid.lastOpId = 171
 	default:
-		rid.lastOpId = 170
+		rid.lastOpId = 174
 	}
 
 	// Ruby does not provide introspection data, hard code the struct field offsets. Some
@@ -1717,7 +1840,7 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpr
 		} else {
 			vms.vm_struct.gc_objspace = 1272
 		}
-		if version >= rubyVersion(4, 0, 6) {
+		if usesRuby406Layout {
 			// Ruby 4.0.6 inserted rb_vm_t.master_box before root_box,
 			// shifting the gc.objspace field by one pointer.
 			// https://github.com/ruby/ruby/blob/v4.0.6/vm_core.h
@@ -1725,6 +1848,20 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpr
 			vms.vm_struct.gc_objspace += 8
 		}
 		vms.objspace.flags = 28
+	case version >= rubyVersion(4, 1, 0):
+		// Ruby 4.1 moved the GC objspace from rb_vm_t into each ractor; the
+		// current one is thread->ractor->objspace. vm.gc.global_objspace has a
+		// different type and must not be used instead.
+		// https://github.com/Shopify/ruby/blob/a68e42cfad16857e146d27044c9116cd4bae950b/gc.c#L248
+		// https://github.com/Shopify/ruby/blob/a68e42cfad16857e146d27044c9116cd4bae950b/ractor_core.h#L154
+		rid.hasObjspace = true
+		vms.thread_struct.ractor = 24
+		vms.objspace.flags = 76
+		if runtime.GOARCH == "amd64" {
+			vms.rb_ractor_struct.objspace = 600
+		} else {
+			vms.rb_ractor_struct.objspace = 616
+		}
 	default:
 		rid.hasObjspace = true
 		vms.objspace.flags = 20
@@ -1757,6 +1894,9 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpr
 		vms.control_frame_struct.size_of_control_frame_struct = 56
 	}
 	vms.iseq_struct.body = 16
+	if version >= rubyVersion(4, 1, 0) {
+		vms.iseq_struct.body = 8
+	}
 
 	vms.iseq_constant_body.iseq_type = 0
 	vms.iseq_constant_body.size = 4
@@ -1799,6 +1939,15 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpr
 		// 304 is the size without them and the "common" size regardless of config.
 		// It is safer to set this to the smaller value, especially since the highest field we actually access is much lower
 		vms.iseq_constant_body.size_of_iseq_constant_body = 304
+	case version >= rubyVersion(4, 1, 0):
+		// https://github.com/Shopify/ruby/blob/a68e42cfad16857e146d27044c9116cd4bae950b/vm_core.h#L433
+		vms.iseq_constant_body.insn_info_body = 104
+		vms.iseq_constant_body.insn_info_size = 120
+		vms.iseq_constant_body.succ_index_table = 112
+		vms.iseq_constant_body.local_iseq = 160
+		// Read only the prefix through local_iseq; the trailing JIT fields depend on
+		// the build configuration and are not needed for symbolization.
+		vms.iseq_constant_body.size_of_iseq_constant_body = 168
 	default: // 3.3.x and 3.5.x have the same values
 		vms.iseq_constant_body.insn_info_body = 112
 		vms.iseq_constant_body.insn_info_size = 128
@@ -1813,6 +1962,13 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpr
 	vms.iseq_location_struct.base_label = 8
 	vms.iseq_location_struct.label = 16
 	vms.iseq_location_struct.size_of_iseq_location_struct = 24
+	if version >= rubyVersion(4, 1, 0) {
+		// Ruby 4.1 removed base_label; readIseqBody derives it via local_iseq.
+		// https://github.com/Shopify/ruby/blob/a68e42cfad16857e146d27044c9116cd4bae950b/vm_core.h#L342
+		vms.iseq_location_struct.base_label = 0
+		vms.iseq_location_struct.label = 8
+		vms.iseq_location_struct.size_of_iseq_location_struct = 16
+	}
 
 	switch {
 	case version < rubyVersion(2, 6, 0):
@@ -1870,9 +2026,27 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpr
 	vms.rb_method_iseq_struct.iseqptr = 0
 
 	vms.rb_symbols_t.ids = 16
+	if version >= rubyVersion(4, 1, 0) {
+		vms.rtypeddata_struct.data_type = 24
+		vms.rtypeddata_struct.data = 32
+		vms.rtypeddata_struct.size_of_rtypeddata = 40
+		vms.id_entry_dir_struct.capa = 0
+		vms.id_entry_dir_struct.entries = 8
+		vms.rb_darray_struct.size = 0
+		vms.rb_darray_struct.data = 16
+		vms.sym_id_entry_struct.str = 8
+		vms.sym_id_entry_struct.size_of_sym_id_entry = 16
+	}
 
 	if version >= rubyVersion(3, 0, 0) {
-		if version >= rubyVersion(4, 0, 0) {
+		if version >= rubyVersion(4, 1, 0) {
+			// https://github.com/Shopify/ruby/blob/a68e42cfad16857e146d27044c9116cd4bae950b/ractor_core.h#L78
+			if runtime.GOARCH == "amd64" {
+				vms.rb_ractor_struct.running_ec = 416
+			} else {
+				vms.rb_ractor_struct.running_ec = 432
+			}
+		} else if version >= rubyVersion(4, 0, 0) {
 			// Ruby 4.0+ redesigned rb_ractor_sync with Port-based API.
 			// Offsets determined via GDB analysis of rb_ractor_struct.
 			if runtime.GOARCH == "amd64" {
@@ -1880,7 +2054,7 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpr
 			} else {
 				vms.rb_ractor_struct.running_ec = 0x148
 			}
-			if version >= rubyVersion(4, 0, 6) {
+			if usesRuby406Layout {
 				// Ruby 4.0.6 added runnable_hot_th and runnable_hot_th_waiting
 				// to struct rb_thread_sched, which is embedded in
 				// rb_ractor_struct.threads before running_ec.
@@ -1900,6 +2074,15 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpr
 			} else {
 				vms.rb_ractor_struct.running_ec = 0x218
 			}
+		}
+	}
+
+	if version >= rubyVersion(4, 1, 0) {
+		// ZJIT-enabled builds export rb_zjit_entry; it is non-zero while ZJIT
+		// runs, and then CFP_PC/CFP_ISEQ read the JIT frame instead of the CFP.
+		// https://github.com/Shopify/ruby/blob/a68e42cfad16857e146d27044c9116cd4bae950b/zjit.h#L204
+		if symbol, symbolErr := ef.LookupSymbol("rb_zjit_entry"); symbolErr == nil {
+			rid.zjitEntryAddr = libpf.Address(symbol.Address)
 		}
 	}
 

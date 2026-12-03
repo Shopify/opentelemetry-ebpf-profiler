@@ -16,7 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -35,12 +35,6 @@ var ErrNoMappings = errors.New("no mappings")
 // ErrCallbackStopped is returned when the IterateMappings callback returns
 // false, signaling that iteration was intentionally interrupted.
 var ErrCallbackStopped = errors.New("IterateMappings stopped by callback")
-
-// ErrMappingFileUnavailable signals OpenELFMapping to fall back to
-// OpenELF. Returned both when the implementation has no backing-file
-// route (CoredumpProcess) and when a specific file is missing from the
-// backing store (StoreCoredump bundle miss).
-var ErrMappingFileUnavailable = errors.New("mapping backing file unavailable")
 
 const (
 	containerSource = "[0-9a-f]{64}"
@@ -70,22 +64,6 @@ type systemProcess struct {
 }
 
 var _ Process = &systemProcess{}
-
-var bufPool sync.Pool
-
-// mappingParseBufferSize defines the initial buffer size used to store lines from
-// /proc/PID/maps during parsing of mappings.
-
-const mappingParseBufferSize = 256
-
-func init() {
-	bufPool = sync.Pool{
-		New: func() any {
-			buf := make([]byte, mappingParseBufferSize)
-			return &buf
-		},
-	}
-}
 
 // New returns an object with Process interface accessing it
 func New(pid, tid libpf.PID) Process {
@@ -138,9 +116,11 @@ func (sp *systemProcess) GetProcessMeta(enrichers []MetaEnricher) Meta {
 }
 
 // parseContainerID parses cgroup v1 and v2 container IDs
-func parseContainerID(cgroupFile io.Reader) libpf.String {
+func parseContainerID(cgroupFile io.Reader) (libpf.String, error) {
+	buf := libpf.GetBuffer(4096)
+	defer libpf.PutBuffer(buf)
+
 	scanner := bufio.NewScanner(cgroupFile)
-	buf := make([]byte, 512)
 	// Providing a predefined buffer overrides the internal buffer that Scanner uses (4096 bytes).
 	// We can do that and also set a maximum allocation size on the following call.
 	// With a maximum of 4096 characters path in the kernel, 8192 should be fine here. We don't
@@ -156,14 +136,14 @@ func parseContainerID(cgroupFile io.Reader) libpf.String {
 		if len(m) == 4 {
 			sub := line[m[2]:m[3]]
 			if parts := expContainerID.FindStringSubmatchIndex(sub); len(parts) == 4 {
-				return libpf.Intern(sub[parts[2]:parts[3]])
+				return libpf.Intern(sub[parts[2]:parts[3]]), scanner.Err()
 			}
 		}
 		log.Debugf("Could not extract container ID from line: %s", line)
 	}
 
 	// No containerID could be extracted
-	return libpf.NullString
+	return libpf.NullString, scanner.Err()
 }
 
 // extractContainerID returns the containerID for pid (supports both cgroup v1 and v2)
@@ -174,7 +154,7 @@ func extractContainerID(pid libpf.PID) (libpf.String, error) {
 	}
 	defer cgroupFile.Close()
 
-	return parseContainerID(cgroupFile), nil
+	return parseContainerID(cgroupFile)
 }
 
 // cgroupRootInode returns the inode of /proc/<pid>/root/sys/fs/cgroup, which identifies
@@ -187,25 +167,40 @@ func cgroupRootInode(procBase string) (uint64, error) {
 	return st.Ino, nil
 }
 
-// NewEnvVarsEnricher returns a MetaEnricher that captures a filtered subset of the
-// process's environment variables into Meta.EnvVariables.
-func NewEnvVarsEnricher(includeEnvVars libpf.Set[string]) MetaEnricher {
+// NewEnvVarsEnricher returns a MetaEnricher that captures the process's
+// environment variables into Meta.EnvVariables and Meta.InternalEnvVariables.
+// A name in both sets is captured into both.
+func NewEnvVarsEnricher(reported, internal libpf.Set[string]) MetaEnricher {
 	return MetaEnricherFunc(func(procBase string, meta *Meta) {
-		var envVarMap map[libpf.String]libpf.String
-		if envVars, err := os.ReadFile(procBase + "environ"); err == nil {
-			envVarMap = make(map[libpf.String]libpf.String, len(includeEnvVars))
-			// environ has environment variables separated by a null byte (hex: 00)
-			for envVar := range strings.SplitSeq(pfunsafe.ToString(envVars), "\000") {
-				var fields [2]string
-				if stringutil.SplitN(envVar, "=", fields[:]) < 2 {
-					continue
+		envVars, err := os.ReadFile(procBase + "environ")
+		if err != nil {
+			return
+		}
+		// environ has environment variables separated by a null byte (hex: 00)
+		for envVar := range strings.SplitSeq(pfunsafe.ToString(envVars), "\000") {
+			var fields [2]string
+			if stringutil.SplitN(envVar, "=", fields[:]) < 2 {
+				continue
+			}
+			_, wantReported := reported[fields[0]]
+			_, wantInternal := internal[fields[0]]
+			if !wantReported && !wantInternal {
+				continue
+			}
+			name, value := libpf.Intern(fields[0]), libpf.Intern(fields[1])
+			if wantReported {
+				if meta.EnvVariables == nil {
+					meta.EnvVariables = make(map[libpf.String]libpf.String)
 				}
-				if _, ok := includeEnvVars[fields[0]]; ok {
-					envVarMap[libpf.Intern(fields[0])] = libpf.Intern(fields[1])
+				meta.EnvVariables[name] = value
+			}
+			if wantInternal {
+				if meta.InternalEnvVariables == nil {
+					meta.InternalEnvVariables = make(map[libpf.String]libpf.String, len(internal))
 				}
+				meta.InternalEnvVariables[name] = value
 			}
 		}
-		meta.EnvVariables = envVarMap
 	})
 }
 
@@ -296,19 +291,10 @@ func trimMappingPath(path string) string {
 func iterateMappings(mapsFile io.Reader, callback func(m RawMapping) bool) (uint32, error) {
 	numParseErrors := uint32(0)
 	scanner := bufio.NewScanner(mapsFile)
-	scanBuf := bufPool.Get().(*[]byte)
-	if scanBuf == nil {
-		return 0, errors.New("failed to get memory from sync pool")
-	}
-	defer func() {
-		// Reset memory and return it for reuse.
-		for j := 0; j < len(*scanBuf); j++ {
-			(*scanBuf)[j] = 0x0
-		}
-		bufPool.Put(scanBuf)
-	}()
+	scanBuf := libpf.GetBuffer(4096)
+	defer libpf.PutBuffer(scanBuf)
 
-	scanner.Buffer(*scanBuf, 8192)
+	scanner.Buffer(scanBuf, 8192)
 	for scanner.Scan() {
 		var fields [6]string
 		var addrs [2]string
@@ -513,6 +499,38 @@ func extractMapping(pr Process, m *RawMapping) (*bytes.Reader, error) {
 	return bytes.NewReader(data), nil
 }
 
+// memoryFile is an fs.File over mapping data copied from process memory.
+type memoryFile struct {
+	*bytes.Reader
+	name string
+}
+
+func (memoryFile) Close() error { return nil }
+
+func (f memoryFile) Stat() (fs.FileInfo, error) {
+	return memoryFileInfo{f}, nil
+}
+
+type memoryFileInfo struct {
+	f memoryFile
+}
+
+func (i memoryFileInfo) Name() string       { return i.f.name }
+func (i memoryFileInfo) Size() int64        { return i.f.Size() }
+func (i memoryFileInfo) Mode() fs.FileMode  { return 0o444 }
+func (i memoryFileInfo) ModTime() time.Time { return time.Time{} }
+func (i memoryFileInfo) IsDir() bool        { return false }
+func (i memoryFileInfo) Sys() any           { return nil }
+
+// openVDSO returns the VDSO mapping's content, read from process memory.
+func openVDSO(pr Process, m *RawMapping) (fs.File, error) {
+	vdso, err := extractMapping(pr, m)
+	if err != nil {
+		return nil, fmt.Errorf("failed to extract VDSO: %v", err)
+	}
+	return memoryFile{Reader: vdso, name: VdsoPathName}, nil
+}
+
 // openInProcRoot opens a file within a process's filesystem namespace.
 func openInProcRoot(pid libpf.PID, filePath string) (*os.File, error) {
 	return openInRoot(fmt.Sprintf("/proc/%d/root", pid), filePath)
@@ -544,7 +562,10 @@ func (sp *systemProcess) getMappingFile(m *RawMapping) (*os.File, error) {
 	return os.Open(filename)
 }
 
-func (sp *systemProcess) OpenMappingFile(m *RawMapping) (ReadAtCloser, error) {
+func (sp *systemProcess) OpenMappingFile(m *RawMapping) (fs.File, error) {
+	if m.IsVDSO() {
+		return openVDSO(sp, m)
+	}
 	return sp.getMappingFile(m)
 }
 
@@ -579,43 +600,20 @@ func (sp *systemProcess) CalculateMappingFileID(m *RawMapping) (libpf.FileID, er
 	}
 	f, err := sp.getMappingFile(m)
 	if err != nil {
-		return libpf.FileID{}, fmt.Errorf("failed to get mapping file: %v", err)
+		return libpf.FileID{}, fmt.Errorf("failed to get mapping file: %w", err)
 	}
 	defer f.Close()
 	return libpf.FileIDFromExecutableReader(f)
 }
 
-func (sp *systemProcess) OpenELF(file string) (*pfelf.File, error) {
-	// Open the file using the process-specific root. Callers that have a
-	// RawMapping should use OpenELFMapping instead, which can open deleted
-	// or replaced files via /proc/<pid>/map_files.
+// Open implements the fs.FS interface. Callers that have a RawMapping should
+// use OpenMappingFile instead, which can open deleted or replaced files via
+// /proc/<pid>/map_files.
+func (sp *systemProcess) Open(name string) (fs.File, error) {
+	if !fs.ValidPath(name) {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
+	}
+	// Open the file using the process-specific root.
 	// Use openat2 with RESOLVE_IN_ROOT to prevent symlink escapes from the container.
-	f, err := openInProcRoot(sp.pid, file)
-	if err != nil {
-		return nil, err
-	}
-	return pfelf.NewFileOwned(f)
-}
-
-// OpenELFMapping opens a memory mapping as an ELF file. VDSO is read
-// from process memory; other mappings go through OpenMappingFile so
-// systemProcess can use /proc/<pid>/map_files for deleted-file safety.
-// Only ErrMappingFileUnavailable triggers a fallback to OpenELF; other
-// OpenMappingFile errors are wrapped and returned.
-func OpenELFMapping(pr Process, m *RawMapping) (*pfelf.File, error) {
-	if m.IsVDSO() {
-		vdso, err := extractMapping(pr, m)
-		if err != nil {
-			return nil, fmt.Errorf("failed to extract VDSO: %v", err)
-		}
-		return pfelf.NewFile(vdso, 0, false)
-	}
-	rac, err := pr.OpenMappingFile(m)
-	if err != nil {
-		if errors.Is(err, ErrMappingFileUnavailable) {
-			return pr.OpenELF(m.Path)
-		}
-		return nil, fmt.Errorf("OpenMappingFile path=%q vaddr=%#x: %w", m.Path, m.Vaddr, err)
-	}
-	return pfelf.NewFileOwned(rac)
+	return openInProcRoot(sp.pid, name)
 }

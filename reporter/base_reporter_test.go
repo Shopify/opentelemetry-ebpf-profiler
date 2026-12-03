@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pprofile"
 	"go.opentelemetry.io/otel/attribute"
+	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
 
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/libpf/xsync"
@@ -20,19 +21,41 @@ import (
 
 var (
 	profileTypeSampling = &samples.TypeMetadata{
-		PeriodType: "cpu",
-		PeriodUnit: "nanoseconds",
-		SampleType: "samples",
-		SampleUnit: "count",
+		SampleTypes: []samples.SampleType{{
+			Type: "samples",
+			Unit: "count",
+			Period: &samples.Period{
+				Type:  "cpu",
+				Unit:  "nanoseconds",
+				Value: 1e9 / 100,
+			},
+		}},
+		AppendValues: samples.AppendFirstContextValue,
 	}
 	profileTypeOffCPU = &samples.TypeMetadata{
-		SampleType:   "off_cpu",
-		SampleUnit:   "nanoseconds",
+		SampleTypes:  []samples.SampleType{{Type: "off_cpu", Unit: "nanoseconds"}},
 		ReportValues: true,
+		AppendValues: samples.AppendFirstContextValue,
 	}
 	profileTypeProbe = &samples.TypeMetadata{
-		SampleType: "events",
-		SampleUnit: "count",
+		SampleTypes:  []samples.SampleType{{Type: "events", Unit: "count"}},
+		AppendValues: samples.AppendFirstContextValue,
+	}
+	profileTypeDerived = &samples.TypeMetadata{
+		SampleTypes: []samples.SampleType{
+			{Type: "alloc_space", Unit: "bytes"},
+			{Type: "alloc_objects", Unit: "count"},
+		},
+		ReportValues: true,
+		AppendValues: func(dst []int64, meta *samples.TraceEventMeta) []int64 {
+			value := int64(meta.ContextValues[0])
+			size := int64(meta.ContextValues[2])
+			objects := int64(1)
+			if size > 0 {
+				objects = max(value/size, 1)
+			}
+			return append(dst, value, objects)
+		},
 	}
 )
 
@@ -42,13 +65,12 @@ func createTestBaseReporter(t *testing.T, cfg *Config) *baseReporter {
 
 	if cfg == nil {
 		cfg = &Config{
-			Name:             "test-agent",
-			Version:          "v1.0.0",
-			SamplesPerSecond: 100,
+			Name:    "test-agent",
+			Version: "v1.0.0",
 		}
 	}
 
-	pdataInstance, err := pdata.New(cfg.SamplesPerSecond, cfg.ExtraSampleAttrProd)
+	pdataInstance, err := pdata.New(cfg.ExtraSampleAttrProd)
 	require.NoError(t, err)
 
 	return &baseReporter{
@@ -109,7 +131,7 @@ func TestBaseReporterGenerate(t *testing.T) {
 		Timestamp:      libpf.UnixTime64(now.UnixNano()),
 		Comm:           libpf.NewCommFromString("app1"),
 		ExecutablePath: libpf.Intern("/usr/bin/app1"),
-		APMServiceName: "service1",
+		ResourceAttrs:  attribute.NewSet(semconv.ServiceName("service1")),
 		ContainerID:    libpf.Intern("container-1"),
 		PID:            1000,
 		TID:            1001,
@@ -121,13 +143,13 @@ func TestBaseReporterGenerate(t *testing.T) {
 		Timestamp:      libpf.UnixTime64(now.Add(time.Second).UnixNano()),
 		Comm:           libpf.NewCommFromString("app2"),
 		ExecutablePath: libpf.Intern("/usr/bin/app2"),
-		APMServiceName: "service2",
+		ResourceAttrs:  attribute.NewSet(semconv.ServiceName("service2")),
 		ContainerID:    libpf.Intern("container-2"),
 		PID:            2000,
 		TID:            2001,
 		CPU:            1,
 		ProfileType:    profileTypeOffCPU,
-		Value:          5000000, // 5ms
+		ContextValues:  []uint64{5000000}, // 5ms
 	}
 
 	err := reporter.ReportTraceEvent(trace1, meta1)
@@ -177,6 +199,161 @@ func TestBaseReporterGenerate(t *testing.T) {
 		"Should have at least one profile")
 }
 
+// TestReportTraceEventDerivesValuesEagerly verifies that the reporter transforms
+// each event's context values into a fixed-width group when the event is recorded.
+func TestReportTraceEventDerivesValuesEagerly(t *testing.T) {
+	reporter := createTestBaseReporter(t, nil)
+	trace := singleNativeFrameTrace()
+
+	// Same stack + meta so all three events aggregate into one TraceEvents.
+	meta := func(ts, value int64, size uint64) *samples.TraceEventMeta {
+		return &samples.TraceEventMeta{
+			Timestamp:      libpf.UnixTime64(time.Unix(ts, 0).UnixNano()),
+			Comm:           libpf.NewCommFromString("app"),
+			ExecutablePath: libpf.Intern("/usr/bin/app"),
+			PID:            1234,
+			TID:            1235,
+			ProfileType:    profileTypeDerived,
+			ContextValues:  []uint64{uint64(value), 0, size},
+		}
+	}
+
+	// Derive is value/size (min 1); a zero size falls back to 1.
+	require.NoError(t, reporter.ReportTraceEvent(trace, meta(1010, 1000, 100)))
+	require.NoError(t, reporter.ReportTraceEvent(trace, meta(1020, 64, 64)))
+	require.NoError(t, reporter.ReportTraceEvent(trace, meta(1030, 500, 0)))
+
+	treePtr := reporter.traceEvents.RLock()
+	defer reporter.traceEvents.RUnlock(&treePtr)
+	require.Len(t, *treePtr, 1)
+	for _, rtp := range *treePtr {
+		events := rtp.Events[profileTypeDerived]
+		require.Len(t, events, 1)
+		for _, traceEvents := range events {
+			assert.Equal(t, []int64{1000, 10, 64, 1, 500, 1}, traceEvents.Values)
+		}
+	}
+}
+
+func TestReportTraceEventRejectsWrongValueCount(t *testing.T) {
+	reporter := createTestBaseReporter(t, nil)
+	profileType := &samples.TypeMetadata{
+		SampleTypes: []samples.SampleType{
+			{Type: "space", Unit: "bytes"},
+			{Type: "objects", Unit: "count"},
+		},
+		AppendValues: func(dst []int64, meta *samples.TraceEventMeta) []int64 {
+			return append(dst, int64(meta.ContextValues[0]))
+		},
+	}
+	meta := &samples.TraceEventMeta{
+		ProfileType:   profileType,
+		ContextValues: []uint64{42},
+	}
+
+	err := reporter.ReportTraceEvent(singleNativeFrameTrace(), meta)
+	require.ErrorContains(t, err, "appended 1 values, expected 2")
+}
+
+func TestReportTraceEventWithoutContextValues(t *testing.T) {
+	reporter := createTestBaseReporter(t, nil)
+	meta := &samples.TraceEventMeta{
+		Timestamp:   libpf.UnixTime64(time.Now().UnixNano()),
+		PID:         1000,
+		TID:         1001,
+		ProfileType: profileTypeSampling,
+	}
+
+	require.NoError(t, reporter.ReportTraceEvent(singleNativeFrameTrace(), meta))
+
+	treePtr := reporter.traceEvents.RLock()
+	defer reporter.traceEvents.RUnlock(&treePtr)
+	for _, rtp := range *treePtr {
+		for _, events := range rtp.Events {
+			for _, traceEvents := range events {
+				assert.Equal(t, []int64{0}, traceEvents.Values)
+				assert.Len(t, traceEvents.Timestamps, 1)
+			}
+		}
+	}
+}
+
+func serviceAttrs(name string) attribute.Set {
+	return attribute.NewSet(semconv.ServiceName(name))
+}
+
+func singleNativeFrameTrace() *libpf.Trace {
+	frames := make(libpf.Frames, 0, 1)
+	frames.Append(&libpf.Frame{
+		Type:            libpf.NativeFrame,
+		AddressOrLineno: 0x100,
+		FunctionName:    libpf.Intern("f"),
+	})
+	return &libpf.Trace{Frames: frames}
+}
+
+// baseMetaWithResourceAttrs builds meta for one synthetic PID, varying only the
+// resource attributes so every event lands in the same bucket.
+func baseMetaWithResourceAttrs(resourceAttrs attribute.Set) *samples.TraceEventMeta {
+	return &samples.TraceEventMeta{
+		Timestamp:      libpf.UnixTime64(time.Now().UnixNano()),
+		Comm:           libpf.NewCommFromString("svc"),
+		ExecutablePath: libpf.Intern("/usr/bin/svc"),
+		ContainerID:    libpf.Intern("c1"),
+		PID:            1234,
+		TID:            1235,
+		ProfileType:    profileTypeSampling,
+		ResourceAttrs:  resourceAttrs,
+	}
+}
+
+func serviceNameIn(t *testing.T, reporter *baseReporter) string {
+	t.Helper()
+	treePtr := reporter.traceEvents.RLock()
+	defer reporter.traceEvents.RUnlock(&treePtr)
+	require.Len(t, *treePtr, 1, "all samples for one PID belong to a single bucket")
+	for _, rtp := range *treePtr {
+		v, _ := rtp.ResourceAttrs.Value(semconv.ServiceNameKey)
+		return v.AsString()
+	}
+	return ""
+}
+
+// The bucket's resource attributes track the most recent sample's, so a context
+// detected or cleared mid-interval applies to the whole reporting period.
+func TestReportTraceEventResourceAttrsTrackLatest(t *testing.T) {
+	tests := map[string]struct {
+		reported []attribute.Set
+		want     string
+	}{
+		"late publish applies to earlier samples": {
+			reported: []attribute.Set{{}, {}, serviceAttrs("svc")},
+			want:     "svc",
+		},
+		"republish replaces previous": {
+			reported: []attribute.Set{serviceAttrs("svc-v1"), serviceAttrs("svc-v2")},
+			want:     "svc-v2",
+		},
+		// A mapping gone on teardown must drop attribution rather than leave
+		// the last-seen resource attached.
+		"cleared context clears attribution": {
+			reported: []attribute.Set{serviceAttrs("svc"), {}},
+			want:     "",
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			reporter := createTestBaseReporter(t, nil)
+			trace := singleNativeFrameTrace()
+			for _, attrs := range tt.reported {
+				require.NoError(t, reporter.ReportTraceEvent(trace,
+					baseMetaWithResourceAttrs(attrs)))
+			}
+			assert.Equal(t, tt.want, serviceNameIn(t, reporter))
+		})
+	}
+}
+
 // processNameAttrProducer is a test SampleAttrProducer that reads "process.name" from
 // TraceEventMeta.ExtraMeta (populated by a ProcessMetaEnricher) and emits it as a
 // sample attribute, exercising the full enricher → TraceEventMeta → attribute pipeline.
@@ -211,22 +388,11 @@ func TestProcessMetaEnricherPipeline(t *testing.T) {
 	cfg := &Config{
 		Name:                "test-agent",
 		Version:             "v1.0.0",
-		SamplesPerSecond:    100,
 		ExtraSampleAttrProd: &processNameAttrProducer{},
 	}
 	reporter := createTestBaseReporter(t, cfg)
 
-	trace := &libpf.Trace{
-		Frames: func() libpf.Frames {
-			frames := make(libpf.Frames, 0, 1)
-			frames.Append(&libpf.Frame{
-				Type:            libpf.NativeFrame,
-				AddressOrLineno: 0x1000,
-				FunctionName:    libpf.Intern("main"),
-			})
-			return frames
-		}(),
-	}
+	trace := singleNativeFrameTrace()
 
 	now := time.Now()
 	// Simulate what a ProcessMetaEnricher would have stored in ExtraMeta at
@@ -277,4 +443,303 @@ func TestProcessMetaEnricherPipeline(t *testing.T) {
 		}
 	}
 	assert.True(t, found, "expected process.name=myapp in the attribute table")
+}
+
+func TestCustomLabelsArePartOfSampleIdentity(t *testing.T) {
+	reporter := createTestBaseReporter(t, nil)
+	frames := make(libpf.Frames, 0, 1)
+	frames.Append(&libpf.Frame{
+		Type:            libpf.GoFrame,
+		AddressOrLineno: 42,
+		FunctionName:    libpf.Intern("work"),
+	})
+
+	meta := &samples.TraceEventMeta{
+		Timestamp:      libpf.UnixTime64(time.Now().UnixNano()),
+		Comm:           libpf.NewCommFromString("app"),
+		ExecutablePath: libpf.Intern("/usr/bin/app"),
+		PID:            1000,
+		TID:            1001,
+		CPU:            0,
+		ProfileType:    profileTypeSampling,
+	}
+
+	for _, value := range []string{"tenant-a", "tenant-b", "tenant-a"} {
+		trace := &libpf.Trace{
+			Frames: frames,
+			CustomLabels: map[libpf.String]libpf.String{
+				libpf.Intern("tenant"): libpf.Intern(value),
+			},
+		}
+		require.NoError(t, reporter.ReportTraceEvent(trace, meta))
+		meta.Timestamp++
+	}
+
+	eventsTreePtr := reporter.traceEvents.RLock()
+	eventsTree := *eventsTreePtr
+	reporter.traceEvents.RUnlock(&eventsTreePtr)
+	profiles, err := reporter.pdata.Generate(eventsTree, reporter.name, reporter.version,
+		reporter.collectionStartTime, time.Now())
+	require.NoError(t, err)
+	require.Equal(t, 2, profiles.SampleCount())
+
+	dictionary := profiles.Dictionary()
+	profileSamples := profiles.ResourceProfiles().At(0).ScopeProfiles().At(0).Profiles().At(0).Samples()
+	labelValues := make(map[string]struct{}, profileSamples.Len())
+	timestampsByLabel := make(map[string]int, profileSamples.Len())
+	for i := 0; i < profileSamples.Len(); i++ {
+		profileSample := profileSamples.At(i)
+		attributeIndices := profileSample.AttributeIndices()
+		for j := 0; j < attributeIndices.Len(); j++ {
+			attr := dictionary.AttributeTable().At(int(attributeIndices.At(j)))
+			if dictionary.StringTable().At(int(attr.KeyStrindex())) == "process.context.label.tenant" {
+				value := attr.Value().Str()
+				labelValues[value] = struct{}{}
+				timestampsByLabel[value] = profileSample.TimestampsUnixNano().Len()
+			}
+		}
+	}
+	require.Equal(t, map[string]struct{}{
+		"tenant-a": {},
+		"tenant-b": {},
+	}, labelValues)
+	require.Equal(t, map[string]int{
+		"tenant-a": 2,
+		"tenant-b": 1,
+	}, timestampsByLabel)
+}
+
+type testSnapshotSource struct {
+	profiles []samples.SnapshotProfile
+}
+
+func (p *testSnapshotSource) ProduceSnapshots() []samples.SnapshotProfile {
+	return p.profiles
+}
+
+// TestMergeSnapshotsIntoTree verifies that probe snapshot samples land in the
+// event tree keyed by their process and use the same value transform as events.
+func TestMergeSnapshotsIntoTree(t *testing.T) {
+	profileType := &samples.TypeMetadata{
+		SampleTypes: []samples.SampleType{
+			{Type: "inuse_space", Unit: "bytes"},
+			{Type: "inuse_objects", Unit: "count"},
+		},
+		ReportValues:      true,
+		OmitThreadContext: true,
+		AppendValues: func(dst []int64, meta *samples.TraceEventMeta) []int64 {
+			return append(dst, int64(meta.ContextValues[0]), int64(meta.ContextValues[1]))
+		},
+	}
+
+	reporter := createTestBaseReporter(t, &Config{
+		Name:    "test-agent",
+		Version: "v1.0.0",
+	})
+	resourceKey := samples.ResourceKey{
+		PID:            42,
+		ExecutablePath: libpf.Intern("/bin/app"),
+		ContainerID:    libpf.Intern("container-1"),
+	}
+	envVars := map[libpf.String]libpf.String{
+		libpf.Intern("DEPLOYMENT_ENV"): libpf.Intern("staging"),
+	}
+	resourceAttrs := serviceAttrs("snapshot-service")
+	reporter.SetSnapshotSource(&testSnapshotSource{
+		profiles: []samples.SnapshotProfile{{
+			ProfileType: profileType,
+			Samples: []samples.SnapshotSample{{
+				ResourceKey:   resourceKey,
+				EnvVars:       envVars,
+				ResourceAttrs: resourceAttrs,
+				TraceHash:     libpf.NewTraceHash(1, 2),
+				ContextValues: []uint64{4096, 7},
+			}},
+		}},
+	})
+
+	ts := time.Unix(1700, 0)
+	tree := make(samples.TraceEventsTree)
+	reporter.mergeSnapshots(tree, ts)
+
+	rtp, ok := tree[resourceKey]
+	require.True(t, ok, "no resource entry for the snapshot")
+	assert.Equal(t, envVars, rtp.EnvVars)
+	assert.Equal(t, resourceAttrs.Equivalent(), rtp.ResourceAttrs.Equivalent())
+	events := rtp.Events[profileType]
+	require.Len(t, events, 1)
+
+	ev, ok := events[samples.SampleKey{Hash: libpf.NewTraceHash(1, 2)}]
+	require.True(t, ok, "snapshot sample is not keyed by its trace hash")
+	assert.Equal(t, []int64{4096, 7}, ev.Values)
+	assert.Equal(t, []uint64{uint64(ts.UnixNano())}, ev.Timestamps)
+}
+
+func TestMergeSnapshotsPreservesEventResourceMetadata(t *testing.T) {
+	resourceKey := samples.ResourceKey{PID: 42}
+	snapshotEnvVars := map[libpf.String]libpf.String{
+		libpf.Intern("SOURCE"): libpf.Intern("snapshot"),
+	}
+	snapshotAttrs := serviceAttrs("snapshot-service")
+	source := &testSnapshotSource{
+		profiles: []samples.SnapshotProfile{{
+			ProfileType: profileTypeSampling,
+			Samples: []samples.SnapshotSample{{
+				ResourceKey:   resourceKey,
+				EnvVars:       snapshotEnvVars,
+				ResourceAttrs: snapshotAttrs,
+				TraceHash:     libpf.NewTraceHash(1, 2),
+				ContextValues: []uint64{1},
+			}},
+		}},
+	}
+	reporter := createTestBaseReporter(t, &Config{})
+	reporter.SetSnapshotSource(source)
+
+	// Simulate an event-driven sample having created this resource before the
+	// interval snapshot is merged. Its newer metadata remains authoritative.
+	eventEnvVars := map[libpf.String]libpf.String{
+		libpf.Intern("SOURCE"): libpf.Intern("event"),
+	}
+	eventAttrs := serviceAttrs("event-service")
+	tree := samples.TraceEventsTree{
+		resourceKey: {
+			EnvVars:       eventEnvVars,
+			ResourceAttrs: eventAttrs,
+			Events:        make(map[*samples.TypeMetadata]samples.SampleToEvents),
+		},
+	}
+	reporter.mergeSnapshots(tree, time.Unix(1700, 0))
+
+	rtp := tree[resourceKey]
+	assert.Equal(t, eventEnvVars, rtp.EnvVars)
+	assert.Equal(t, eventAttrs.Equivalent(), rtp.ResourceAttrs.Equivalent())
+	assert.Contains(t, rtp.Events, profileTypeSampling)
+}
+
+// k8sMetaKey is a comparable sample-key payload emitted by k8sTestAttrProducer
+// to model Prophiler's Kubernetes metadata enrichment on snapshot rows.
+type k8sMetaKey struct {
+	pod       string
+	namespace string
+	container string
+	cgroup    string
+}
+
+type k8sTestAttrProducer struct{}
+
+func (p *k8sTestAttrProducer) CollectExtraSampleMeta(_ *libpf.Trace, meta *samples.TraceEventMeta) any {
+	return k8sMetaKey{
+		pod:       meta.ExtraMeta[libpf.Intern("k8s.pod.name")],
+		namespace: meta.ExtraMeta[libpf.Intern("k8s.namespace.name")],
+		container: meta.ContainerID.String(),
+		cgroup:    meta.ExtraMeta[libpf.Intern("process.linux.cgroup")],
+	}
+}
+
+func (p *k8sTestAttrProducer) ExtraSampleAttrs(attrMgr *samples.AttrTableManager, extraMeta any) []int32 {
+	m, ok := extraMeta.(k8sMetaKey)
+	if !ok {
+		return nil
+	}
+	tmp := pprofile.NewSample()
+	attrMgr.AppendOptionalString(tmp.AttributeIndices(), attribute.Key("k8s.pod.name"), m.pod)
+	attrMgr.AppendOptionalString(tmp.AttributeIndices(), attribute.Key("k8s.namespace.name"), m.namespace)
+	attrMgr.AppendOptionalString(tmp.AttributeIndices(), attribute.Key("k8s.container.name"), m.container)
+	attrMgr.AppendOptionalString(tmp.AttributeIndices(), attribute.Key("process.linux.cgroup"), m.cgroup)
+	indices := make([]int32, tmp.AttributeIndices().Len())
+	for i := range indices {
+		indices[i] = tmp.AttributeIndices().At(i)
+	}
+	return indices
+}
+
+// TestMergeSnapshotsPreservesExtraSampleMeta verifies that snapshot rows invoke
+// ExtraSampleAttrProd.CollectExtraSampleMeta with full process metadata and
+// emit the resulting attributes (e.g. Kubernetes pod/namespace/container/cgroup)
+// into generated OTLP profiles.
+func TestMergeSnapshotsPreservesExtraSampleMeta(t *testing.T) {
+	inuseType := &samples.TypeMetadata{
+		SampleTypes: []samples.SampleType{
+			{Type: "inuse_space", Unit: "bytes"},
+			{Type: "inuse_objects", Unit: "count"},
+		},
+		ReportValues:      true,
+		OmitThreadContext: true,
+		AppendValues: func(dst []int64, meta *samples.TraceEventMeta) []int64 {
+			return append(dst, int64(meta.ContextValues[0]), int64(meta.ContextValues[1]))
+		},
+	}
+
+	reporter := createTestBaseReporter(t, &Config{
+		Name:                "test-agent",
+		Version:             "v1.0.0",
+		ExtraSampleAttrProd: &k8sTestAttrProducer{},
+	})
+
+	trace := singleNativeFrameTrace()
+	resourceKey := samples.ResourceKey{
+		PID:            42,
+		ExecutablePath: libpf.Intern("/usr/bin/app"),
+		ContainerID:    libpf.Intern("app-container"),
+	}
+	extra := map[libpf.String]string{
+		libpf.Intern("k8s.pod.name"):         "checkout-7f9d",
+		libpf.Intern("k8s.namespace.name"):   "production",
+		libpf.Intern("process.linux.cgroup"): "/kubepods/burstable/pod123",
+	}
+
+	reporter.SetSnapshotSource(&testSnapshotSource{
+		profiles: []samples.SnapshotProfile{{
+			ProfileType: inuseType,
+			Samples: []samples.SnapshotSample{{
+				ResourceKey:   resourceKey,
+				ExtraMeta:     extra,
+				TraceHash:     trace.Hash(),
+				Frames:        trace.Frames,
+				ContextValues: []uint64{8192, 4},
+			}},
+		}},
+	})
+
+	ts := time.Unix(1700, 0)
+	tree := make(samples.TraceEventsTree)
+	reporter.mergeSnapshots(tree, ts)
+
+	wantKey := samples.SampleKey{
+		Hash: trace.Hash(),
+		ExtraMeta: k8sMetaKey{
+			pod:       "checkout-7f9d",
+			namespace: "production",
+			container: "app-container",
+			cgroup:    "/kubepods/burstable/pod123",
+		},
+	}
+	require.Contains(t, tree[resourceKey].Events[inuseType], wantKey)
+
+	profiles, err := reporter.pdata.Generate(
+		tree, reporter.name, reporter.version, ts.Add(-time.Minute), ts)
+	require.NoError(t, err)
+	require.Equal(t, 1, profiles.ResourceProfiles().Len())
+
+	scopeProfiles := profiles.ResourceProfiles().At(0).ScopeProfiles().At(0).Profiles()
+	require.Equal(t, 2, scopeProfiles.Len(), "expected both inuse_space and inuse_objects profiles")
+
+	dic := profiles.Dictionary()
+	strTable := dic.StringTable()
+	attrTable := dic.AttributeTable()
+	for i := 0; i < scopeProfiles.Len(); i++ {
+		prof := scopeProfiles.At(i)
+		require.Equal(t, 1, prof.Samples().Len())
+		sample := prof.Samples().At(0)
+		gotAttrs := make(map[string]string)
+		for j := 0; j < sample.AttributeIndices().Len(); j++ {
+			attr := attrTable.At(int(sample.AttributeIndices().At(j)))
+			gotAttrs[strTable.At(int(attr.KeyStrindex()))] = attr.Value().Str()
+		}
+		assert.Equal(t, "checkout-7f9d", gotAttrs["k8s.pod.name"])
+		assert.Equal(t, "production", gotAttrs["k8s.namespace.name"])
+		assert.Equal(t, "app-container", gotAttrs["k8s.container.name"])
+		assert.Equal(t, "/kubepods/burstable/pod123", gotAttrs["process.linux.cgroup"])
+	}
 }

@@ -1,6 +1,4 @@
-#ifndef OPTI_NATIVE_STACK_TRACE_H
-#define OPTI_NATIVE_STACK_TRACE_H
-
+#pragma once
 #include "bpfdefs.h"
 #include "extmaps.h"
 #include "go_runtime.h"
@@ -13,42 +11,17 @@
 // The number of native frames to unwind per frame-unwinding eBPF program.
 #define NATIVE_FRAMES_PER_PROGRAM 5
 
-// Record a native frame
-static EBPF_INLINE ErrorCode
-push_native(UnwindState *state, Trace *trace, u64 file, u64 line, bool return_address)
-{
-  const u8 ra_flag = return_address ? FRAME_FLAG_RETURN_ADDRESS : 0;
-
-  u64 *data = push_frame(state, trace, FRAME_MARKER_NATIVE, ra_flag, line, 1);
-  if (!data) {
-    return ERR_STACK_LENGTH_EXCEEDED;
-  }
-  data[0] = file;
-  return ERR_OK;
-}
-
-// A single step for the bsearch into the big_stack_deltas array. This is really a textbook bsearch
-// step, built in a way to update the value of *lo and *hi. This function will be called repeatedly
-// (since we cannot do loops). The return value signals whether the bsearch came to an end / found
-// the right element or whether it needs to continue.
-static EBPF_INLINE bool bsearch_step(void *inner_map, u32 *lo, u32 *hi, u16 page_offset)
-{
-  u32 pivot         = (*lo + *hi) >> 1;
-  StackDelta *delta = bpf_map_lookup_elem(inner_map, &pivot);
-  if (!delta) {
-    *hi = 0;
-    return false;
-  }
-  if (page_offset >= delta->addrLow) {
-    *lo = pivot + 1;
-  } else {
-    *hi = pivot;
-  }
-  return *lo < *hi;
-}
+// The minimal size of a machine opcode
+#if defined(__aarch64__)
+  // 4 bytes/opcode
+  #define MACHINE_OPCODE_SZ_LOG2 2
+#else
+  // 1 byte, but variable length and opcode merging max average 2 bytes/opcode
+  #define MACHINE_OPCODE_SZ_LOG2 1
+#endif
 
 // Get the outer map based on the number of stack delta entries.
-static EBPF_INLINE void *get_stack_delta_map(int mapID)
+static EBPF_INLINE void *get_stack_delta_map(u32 mapID)
 {
   switch (mapID) {
   case 8: return &exe_id_to_8_stack_deltas;
@@ -74,25 +47,23 @@ static EBPF_INLINE void *get_stack_delta_map(int mapID)
 // Get the stack offset of the given instruction.
 static EBPF_INLINE ErrorCode get_stack_delta(UnwindState *state, int *addrDiff, u32 *unwindInfo)
 {
-  unsigned long exe_id = state->text_section_id;
-  unsigned long offset = state->text_section_offset - (int)state->return_address;
+  u64 exe_id = state->text_section_id;
+  u64 offset = state->text_section_offset - (u64)state->return_address;
 
-  // Look up the stack delta page information for this address.
-  StackDeltaPageKey key = {};
-  key.fileID            = exe_id;
-  key.page              = offset & ~STACK_DELTA_PAGE_MASK;
+  // Look up the stack delta data location for this executable.
   DEBUG_PRINT("Look up stack delta for %lx:%lx", exe_id, offset);
-  StackDeltaPageInfo *info = bpf_map_lookup_elem(&stack_delta_page_to_info, &key);
-  if (!info) {
-    DEBUG_PRINT("Failure to look up stack delta page fileID %lx, page %lx", exe_id, offset);
+  StackDeltaMeta *meta = bpf_map_lookup_elem(&exe_id_to_stackdelta_meta, &exe_id);
+  if (!meta) {
+  err_lookup_text_section:
+    DEBUG_PRINT("No stack delta data for %lx:%lx", exe_id, offset);
     state->error_metric = metricID_UnwindNativeErrLookupTextSection;
     return ERR_NATIVE_LOOKUP_TEXT_SECTION;
   }
 
-  void *outer_map = get_stack_delta_map(info->mapID);
+  void *outer_map = get_stack_delta_map(meta->mapID);
   if (!outer_map) {
     DEBUG_PRINT(
-      "Failure to look up outer map for text section %lx in mapID %d", exe_id, (int)info->mapID);
+      "Failure to look up outer map for text section %lx in mapID %d", exe_id, (int)meta->mapID);
     state->error_metric = metricID_UnwindNativeErrLookupStackDeltaOuterMap;
     return ERR_NATIVE_LOOKUP_STACK_DELTA_OUTER_MAP;
   }
@@ -104,72 +75,90 @@ static EBPF_INLINE ErrorCode get_stack_delta(UnwindState *state, int *addrDiff, 
     return ERR_NATIVE_LOOKUP_STACK_DELTA_INNER_MAP;
   }
 
-  // Preinitialize the idx for the index to use for page without any deltas.
-  u32 idx         = info->firstDelta;
-  u16 page_offset = offset & STACK_DELTA_PAGE_MASK;
-  if (info->numDeltas) {
-    // Page has deltas, so find the correct one to use using binary search.
-    u32 lo = info->firstDelta;
-    u32 hi = lo + info->numDeltas;
+  // PCs outside the pages with stack delta data have no unwind info: report
+  // them as invalid. The unsigned subtraction wraps for pages below
+  // firstPage, rejecting both ranges with a single comparison.
+  u64 firstPage = meta->firstPage;
+  u64 page      = offset >> STACK_DELTA_PAGE_BITS;
+  if (page - firstPage >= meta->numPages) {
+    goto stack_delta_invalid;
+  }
+  u32 pageIdx              = (u32)(page - firstPage);
+  StackDeltaPageDesc *desc = bpf_map_lookup_elem(inner_map, &pageIdx);
+  if (!desc) {
+    goto err_lookup_text_section;
+  }
 
-    DEBUG_PRINT(
-      "Intervals should be from %lu to %lu (mapID %d)",
-      (unsigned long)lo,
-      (unsigned long)hi,
-      (int)info->mapID);
+  u16 page_offset = (u16)offset;
+  u32 lo          = desc->firstPair;
+  u32 hi          = lo + desc->numPairs;
 
-    // Do the binary search, up to 16 iterations. Deltas are paged to 64kB pages.
-    // They can contain at most 64kB deltas even if everything is single byte opcodes.
-    int i;
-    for (i = 0; i < 16; i++) {
-      if (!bsearch_step(inner_map, &lo, &hi, page_offset)) {
-        break;
+  // Binary search the page's own pairs. For each address up to 15 iterations
+  // are required: pairs halve the entry count of a 64kB page. Reduce iteration
+  // count based on minimal size of a machine opcode if possible.
+  for (u64 i = 0; i < 15 - MACHINE_OPCODE_SZ_LOG2; i++) {
+    if (hi - lo < 2) {
+      break;
+    }
+    u32 q                = (lo + hi) >> 1;
+    StackDeltaPair *pair = bpf_map_lookup_elem(inner_map, &q);
+    if (!pair) {
+      break;
+    }
+    if (page_offset >= pair->first.addrLow) {
+      lo = q;
+    } else {
+      hi = q;
+    }
+  }
+  if (hi - lo >= 2) {
+    DEBUG_PRINT("Stack delta iterations exceeded for %lx:%lx", exe_id, offset);
+    state->error_metric = metricID_UnwindNativeErrLookupIterations;
+    return ERR_NATIVE_EXCEEDED_DELTA_LOOKUP_ITERATIONS;
+  }
+
+  // The answer pair is pair lo. Its first delta matches page_offset unless
+  // the PC is below all own deltas of the page, in which case the page
+  // descriptor's fallbackInfo carries the covering unwind info, resolved
+  // by user space. Delta-free pages use it for the whole page, and the
+  // first page's fallback is STACK_DELTA_INVALID, as the code below its
+  // first delta is not instrumented.
+  u32 pairIdx     = lo;
+  int deltaOffset = 0;
+  u32 info        = desc->fallbackInfo;
+
+  if (desc->numPairs != 0) {
+    StackDeltaPair *pair = bpf_map_lookup_elem(inner_map, &pairIdx);
+    if (!pair) {
+      DEBUG_PRINT("Failed to look up the stack delta pair for %lx:%lx", exe_id, offset);
+      state->error_metric = metricID_UnwindNativeErrLookupRange;
+      return ERR_NATIVE_LOOKUP_RANGE;
+    }
+    if (page_offset >= pair->first.addrLow) {
+      // The second delta of the pair is the closer match when it also
+      // covers page_offset. This is the only first/second selection.
+      StackDelta *delta = &pair->first;
+      if (page_offset >= pair->second.addrLow) {
+        delta = &pair->second;
       }
+      DEBUG_PRINT(
+        "delta index %d, addrLow 0x%x, unwindInfo %d", pairIdx, delta->addrLow, delta->unwindInfo);
+      deltaOffset = (int)page_offset - (int)delta->addrLow;
+      info        = delta->unwindInfo;
     }
-    if (i >= 16 || hi == 0) {
-      DEBUG_PRINT("Failed bsearch in 16 steps. Corrupt data?");
-      state->error_metric = metricID_UnwindNativeErrLookupIterations;
-      return ERR_NATIVE_EXCEEDED_DELTA_LOOKUP_ITERATIONS;
-    }
-    // After bsearch, 'hi' points to the first entry greater than the requested.
-    idx = hi;
-  }
-
-  // The code above found the first entry with greater address than requested,
-  // so it needs to be decremented by one to get the entry with equal-or-less.
-  // This makes also the logic work cross-pages: if the first entry in within
-  // the page is too large, this actually gets the entry from the previous page.
-  idx--;
-
-  StackDelta *delta = bpf_map_lookup_elem(inner_map, &idx);
-  if (!delta) {
-    state->error_metric = metricID_UnwindNativeErrLookupRange;
-    return ERR_NATIVE_LOOKUP_RANGE;
-  }
-
-  DEBUG_PRINT(
-    "delta index %d, addrLow 0x%x, unwindInfo %d", idx, delta->addrLow, delta->unwindInfo);
-
-  // Calculate PC delta from stack delta for merged delta comparison
-  int deltaOffset = (int)page_offset - (int)delta->addrLow;
-  if (idx < info->firstDelta) {
-    // PC is below the first delta of the corresponding page. This means that
-    // delta->addrLow contains address relative to one page before the page_offset.
-    // Fix up the deltaOffset with this difference of base pages.
-    deltaOffset += 1 << STACK_DELTA_PAGE_BITS;
   }
 
   *addrDiff   = deltaOffset;
-  *unwindInfo = delta->unwindInfo;
+  *unwindInfo = info;
 
-  if (delta->unwindInfo == STACK_DELTA_INVALID) {
+  if (info == STACK_DELTA_INVALID) {
+  stack_delta_invalid:
     state->error_metric = metricID_UnwindNativeErrStackDeltaInvalid;
     return ERR_NATIVE_STACK_DELTA_INVALID;
   }
-  if (delta->unwindInfo == STACK_DELTA_STOP) {
+  if (info == STACK_DELTA_STOP) {
     increment_metric(metricID_UnwindNativeStackDeltaStop);
   }
-
   return ERR_OK;
 }
 
@@ -177,7 +166,7 @@ static EBPF_INLINE ErrorCode get_stack_delta(UnwindState *state, int *addrDiff, 
 // format "BASE_REG + param".
 static EBPF_INLINE u64 unwind_calc_register(UnwindState *state, u8 baseReg, s32 param)
 {
-  return state->regs[baseReg % (sizeof(state->regs) / sizeof(state->regs[0]))] + param;
+  return state->regs[baseReg % (sizeof(state->regs) / sizeof(state->regs[0]))] + (u64)(s64)param;
 }
 
 #if defined(__x86_64__)
@@ -188,7 +177,8 @@ static EBPF_INLINE u64 unwind_calc_register(UnwindState *state, u8 baseReg, s32 
 static EBPF_INLINE u64
 unwind_calc_register_with_deref(UnwindState *state, u8 baseReg, s32 param, bool deref)
 {
-  s32 preDeref = param, postDeref = 0;
+  s32 preDeref  = param;
+  u64 postDeref = 0;
 
   if (deref) {
     // For expressions that dereference the base expression, the parameter is constructed
@@ -205,9 +195,9 @@ unwind_calc_register_with_deref(UnwindState *state, u8 baseReg, s32 param, bool 
   }
 
   // Dereference, and add the postDereference adder.
-  unsigned long val;
+  u64 val;
   if (bpf_probe_read_user(&val, sizeof(val), (void *)addr)) {
-    DEBUG_PRINT("unwind failed to dereference address 0x%lx", (unsigned long)addr);
+    DEBUG_PRINT("unwind failed to dereference address 0x%lx", addr);
     return 0;
   }
   // Return: "*(BASE + preDeref) + postDeref"
@@ -231,12 +221,12 @@ unwind_calc_register_with_deref(UnwindState *state, u8 baseReg, s32 param, bool 
 // is marked with UNWIND_COMMAND_STOP which marks entry points (main function,
 // thread spawn function, signal handlers, ...).
 //
-// delegate_go selects the flavor: NULL unwinds Go frames, non-NULL reports them
-// through the flag instead, leaving state and trace untouched so the caller can
-// hand the frame to the Go capable flavor.
+// delegate_command selects the flavor: NULL unwinds every command, non-NULL reports
+// STACK_DELTA_NATIVE_COMMAND_BIT commands through the flag instead, leaving state and
+// trace untouched so the caller can hand the frame to the fully capable flavor.
 #if defined(__x86_64__)
 static EBPF_INLINE ErrorCode
-unwind_one_frame(PerCPURecord *record, bool *stop, UNUSED bool *delegate_go)
+unwind_one_frame(PerCPURecord *record, bool *stop, bool *delegate_command)
 {
   *stop = false;
 
@@ -253,14 +243,34 @@ unwind_one_frame(PerCPURecord *record, bool *stop, UNUSED bool *delegate_go)
   }
 
   if (unwindInfo & STACK_DELTA_COMMAND_FLAG) {
-    switch (unwindInfo & ~STACK_DELTA_COMMAND_FLAG) {
+    u32 command = unwindInfo & ~STACK_DELTA_COMMAND_FLAG;
+    if (command & STACK_DELTA_NATIVE_COMMAND_BIT) {
+      // Implemented by the native unwinder only. Callers that cannot afford the
+      // implementation inlined into them report the frame instead, which also keeps
+      // the bodies below out of their program.
+      if (delegate_command) {
+        *delegate_command = true;
+        return ERR_OK;
+      }
+      switch (command) {
+      case UNWIND_COMMAND_GO_MORESTACK: {
+        if (go_unwind_morestack(record, state) != ERR_OK) {
+          goto err_native_pc_read;
+        }
+        goto frame_ok;
+      }
+      default: return ERR_UNREACHABLE;
+      }
+    }
+
+    switch (command) {
     case UNWIND_COMMAND_PLT:
       // The toolchains routinely emit a fixed DWARF expression to unwind the full
       // PLT table with one expression to reduce .eh_frame size.
       // This is the hard coded implementation of this expression. For further details,
       // see https://hal.inria.fr/hal-02297690/document, page 4. (DOI: 10.1145/3360572)
-      cfa = state->sp + 8 + ((((state->pc & 15) >= 11) ? 1 : 0) << 3);
-      DEBUG_PRINT("PLT, cfa=0x%lx", (unsigned long)cfa);
+      cfa = state->sp + 8UL + ((((state->pc & 15) >= 11) ? 1UL : 0UL) << 3);
+      DEBUG_PRINT("PLT, cfa=0x%lx", cfa);
       break;
     case UNWIND_COMMAND_SIGNAL: {
       // Use the PerCPURecord scratch union instead of a stack-local buffer to avoid
@@ -314,23 +324,23 @@ unwind_one_frame(PerCPURecord *record, bool *stop, UNUSED bool *delegate_go)
 
     // Resolve the frame's CFA (previous PC is fixed to CFA) address, and
     // the previous FP address if any.
-    state->cfa = cfa = unwind_calc_register_with_deref(
-      state, info->baseReg, param, (info->flags & UNWIND_FLAG_DEREF_CFA) != 0);
-    u64 aux = unwind_calc_register(state, info->auxBaseReg, info->auxParam);
-
-    if (info->flags & UNWIND_FLAG_REGISTER_RA) {
-      // RA was recovered from a register (e.g. __vfork stores RA in %rdi).
-      // FP is not preserved across such calls, clear it for the next frame.
-      state->pc = aux;
-      state->fp = 0;
-      goto nonleaf_frame_ok;
-    }
+    bool deref = (info->flags & UNWIND_FLAG_DEREF_CFA) != 0;
+    u8 baseReg = info->baseReg & 0xf;
+    u8 raReg   = info->baseReg >> 4;
+    state->cfa = cfa = unwind_calc_register_with_deref(state, baseReg, param, deref);
+    u64 aux          = unwind_calc_register(state, info->auxBaseReg, info->auxParam);
 
     if (aux) {
       bpf_probe_read_user(&state->fp, sizeof(state->fp), (void *)aux);
-    } else if (info->baseReg == UNWIND_REG_FP) {
+    } else if (baseReg == UNWIND_REG_FP || raReg == UNWIND_REG_FP) {
       // FP used for recovery, but no new FP value received, clear FP
       state->fp = 0;
+    }
+
+    if (raReg != UNWIND_REG_INVALID) {
+      // RA was recovered from a register (e.g. __vfork stores RA in %rdi).
+      state->pc = unwind_calc_register(state, raReg, 0);
+      goto nonleaf_frame_ok;
     }
   }
 
@@ -347,7 +357,8 @@ frame_ok:
   return ERR_OK;
 }
 #elif defined(__aarch64__)
-static EBPF_INLINE ErrorCode unwind_one_frame(PerCPURecord *record, bool *stop, bool *delegate_go)
+static EBPF_INLINE ErrorCode
+unwind_one_frame(PerCPURecord *record, bool *stop, bool *delegate_command)
 {
   *stop = false;
 
@@ -363,7 +374,36 @@ static EBPF_INLINE ErrorCode unwind_one_frame(PerCPURecord *record, bool *stop, 
   }
 
   if (unwindInfo & STACK_DELTA_COMMAND_FLAG) {
-    switch (unwindInfo & ~STACK_DELTA_COMMAND_FLAG) {
+    u32 command = unwindInfo & ~STACK_DELTA_COMMAND_FLAG;
+    if (command & STACK_DELTA_NATIVE_COMMAND_BIT) {
+      // Implemented by the native unwinder only. Callers that cannot afford the
+      // implementation inlined into them report the frame instead, which also keeps
+      // the bodies below out of their program.
+      if (delegate_command) {
+        *delegate_command = true;
+        return ERR_OK;
+      }
+      switch (command) {
+      case UNWIND_COMMAND_GO_ASMCGOCALL: {
+        error = go_unwind_asmcgocall(record, state);
+        if (error == ERR_OK) {
+          goto frame_ok;
+        }
+        DEBUG_PRINT("go asmcgocall unwind failed: %d", error);
+        *stop = true;
+        return ERR_OK;
+      }
+      case UNWIND_COMMAND_GO_MORESTACK: {
+        if (go_unwind_morestack(record, state) != ERR_OK) {
+          goto err_native_pc_read;
+        }
+        goto frame_ok;
+      }
+      default: return ERR_UNREACHABLE;
+      }
+    }
+
+    switch (command) {
     case UNWIND_COMMAND_SIGNAL: {
       // Use the PerCPURecord scratch union instead of a stack-local buffer to avoid
       // exceeding the 512-byte BPF stack limit when inlined into interpreters.
@@ -385,6 +425,7 @@ static EBPF_INLINE ErrorCode unwind_one_frame(PerCPURecord *record, bool *stop, 
       state->r20 = rt_regs[20];
       state->r22 = rt_regs[22];
       state->r28 = rt_regs[28];
+      state->r7  = rt_regs[7];
 
       state->return_address = false;
       state->lr_invalid     = false;
@@ -397,19 +438,6 @@ static EBPF_INLINE ErrorCode unwind_one_frame(PerCPURecord *record, bool *stop, 
         goto err_native_pc_read;
       }
       goto frame_ok;
-    case UNWIND_COMMAND_GO_ASMCGOCALL: {
-      if (delegate_go) {
-        *delegate_go = true;
-        return ERR_OK;
-      }
-      error = go_unwind_asmcgocall(record, state);
-      if (error == ERR_OK) {
-        goto frame_ok;
-      }
-      DEBUG_PRINT("go asmcgocall unwind failed: %d", error);
-      *stop = true;
-      return ERR_OK;
-    }
     default: return ERR_UNREACHABLE;
     }
   }
@@ -456,10 +484,10 @@ static EBPF_INLINE ErrorCode unwind_one_frame(PerCPURecord *record, bool *stop, 
       return ERR_NATIVE_LR_UNWINDING_MID_TRACE;
     }
   } else {
-    DEBUG_PRINT("RA: %016llX", (u64)ra);
+    DEBUG_PRINT("RA: %016lx", ra);
 
     // read the value of RA from stack
-    int err;
+    long err;
     u64 fpra[2];
     fpra[0] = state->fp;
     if (info->flags & UNWIND_FLAG_FRAME) {
@@ -482,6 +510,4 @@ frame_ok:
 }
 #else
   #error unsupported architecture
-#endif
-
 #endif

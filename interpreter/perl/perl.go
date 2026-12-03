@@ -51,6 +51,7 @@ import (
 	"slices"
 
 	"go.opentelemetry.io/ebpf-profiler/interpreter"
+	"go.opentelemetry.io/ebpf-profiler/support"
 )
 
 const (
@@ -58,9 +59,6 @@ const (
 	// https://github.com/Perl/perl5/blob/v5.32.0/sv.h#L132-L166
 	SVt_MASK uint32 = 0x1f
 	SVt_PVHV uint32 = 12
-
-	// Arbitrary string length limit to make sure we don't panic with out-of-memory
-	hekLenLimit = 0x10000
 )
 
 var (
@@ -79,7 +77,9 @@ func perlVersion(revision, version, subversion byte) uint32 {
 }
 
 func GetLoader(_ Config) interpreter.Loader {
-	return loader
+	return interpreter.NewLoader(loader, []interpreter.InterpreterResource{
+		{MapName: BPFMapName, ProgID: uint32(support.ProgUnwindPerl), ProgName: "unwind_perl"},
+	})
 }
 
 func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpreter.Data, error) {

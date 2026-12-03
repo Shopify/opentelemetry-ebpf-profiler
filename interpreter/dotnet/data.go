@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"reflect"
 	"strconv"
-	"unsafe"
 
 	"go.opentelemetry.io/ebpf-profiler/internal/log"
 
@@ -21,7 +20,6 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/libpf/pfunsafe"
 	"go.opentelemetry.io/ebpf-profiler/libpf/xsync"
 	"go.opentelemetry.io/ebpf-profiler/remotememory"
-	"go.opentelemetry.io/ebpf-profiler/support"
 )
 
 // dotnetCdacHeader is the Dotnet CDAC header
@@ -220,13 +218,6 @@ func (d *dotnetData) Attach(ebpf interpreter.EbpfHandler, pid libpf.PID, bias li
 		return nil, err
 	}
 
-	procInfo := support.DotnetProcInfo{
-		Version: d.version,
-	}
-	if err = ebpf.UpdateProcData(libpf.Dotnet, pid, unsafe.Pointer(&procInfo)); err != nil {
-		return nil, err
-	}
-
 	return &dotnetInstance{
 		d:                   d,
 		rm:                  rm,
@@ -234,7 +225,7 @@ func (d *dotnetData) Attach(ebpf interpreter.EbpfHandler, pid libpf.PID, bias li
 		ranges:              make(map[libpf.Address]dotnetRangeSection),
 		moduleToPEInfo:      make(map[libpf.Address]*peInfo),
 		addrToMethod:        addrToMethod,
-		stringsHeapAddrByPE: make(map[*peInfo]stringsHeapEntry),
+		stringsHeapAddrByPE: make(map[peHash]stringsHeapEntry),
 	}, nil
 }
 

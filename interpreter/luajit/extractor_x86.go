@@ -216,6 +216,46 @@ func (x *x86Extractor) findG2DispatchOffsetFromLjDispatchUpdate(b []byte) (libpf
 	return libpf.Address(leas[0].disp), nil
 }
 
+// findG2JitBaseFromExitHandler extracts the offset of jit_base from G.
+//
+// On trace exit, lj_vm_exit_handler restores BASE/L from G and then NULLs out
+// G->jit_base. All these accesses are relative to the DISPATCH register (r14 on
+// x86, where DISPATCH = G + g2dispatch), e.g.:
+//
+//	movq -0xE30(%r14), %rbp   ; rbp = G->cur_L
+//	movq -0xE20(%r14), %rdx   ; rdx = G->jit_base   (restore BASE)
+//	movq $0,  -0xE20(%r14)    ; G->jit_base = NULL  <-- we match this
+//
+// The clear is a 64-bit store of immediate 0 to DISPATCH+disp, so
+// g2jitbase = g2dispatch + disp. We validate the candidate sits just after
+// cur_L (cur_L+8 without mem_L, cur_L+0x10 with tarantool's mem_L) to
+// disambiguate from any other zeroed field.
+func (x *x86Extractor) findG2JitBaseFromExitHandler(
+	b []byte, g2dispatch, curLOffset libpf.Address) (libpf.Address, error) {
+	b, _ = amd.SkipEndBranch(b) //nolint:errcheck
+	for len(b) > 0 {
+		i, err := x86asm.Decode(b, 64)
+		if err != nil {
+			return 0, err
+		}
+		if i.Op == x86asm.MOV {
+			mem, ok0 := i.Args[0].(x86asm.Mem)
+			imm, ok1 := i.Args[1].(x86asm.Imm)
+			if ok0 && ok1 && imm == 0 && mem.Base == x86asm.R14 && mem.Index == 0 {
+				// x86asm reports a disp32 as its unsigned value in an int64
+				// (e.g. 0xFFFFF1E0 rather than -3616), so sign-extend the low 32
+				// bits before adding. Address wraparound then yields g2dispatch+disp.
+				cand := g2dispatch + libpf.Address(int64(int32(mem.Disp)))
+				if cand > curLOffset && cand <= curLOffset+0x18 {
+					return cand, nil
+				}
+			}
+		}
+		b = b[i.Len:]
+	}
+	return 0, nil
+}
+
 // Find first or second call address, the one whose first argument is 0x10 off of
 // sym's first argument.
 // libluajit-5.1.so`luaopen_jit:
@@ -247,8 +287,7 @@ func (x *x86Extractor) findG2DispatchOffsetFromLjDispatchUpdate(b []byte) (libpf
 //
 //nolint:lll
 func (x *x86Extractor) findLjDispatchUpdateAddr(b []byte, addr libpf.Address) (libpf.Address, error) {
-	it := amd.NewInterpreterWithCode(b)
-	it.CodeAddress = expression.Imm(uint64(addr))
+	it := amd.NewInterpreterWithCodeAt(b, expression.Imm(uint64(addr)))
 	// L is initial RDI (SysV first arg). lj_dispatch_update's first arg is G,
 	// reached via L->glref at offset 0x10. We don't care which register the
 	// compiler parks L in - symbolic tracking handles the chain.
@@ -336,8 +375,7 @@ func (x *x86Extractor) findG2TracesOffsetFromChecktrace(b []byte) (libpf.Address
 }
 
 func (x *x86Extractor) findFirstCall(b []byte, baseAddr libpf.Address) (libpf.Address, error) {
-	it := amd.NewInterpreterWithCode(b)
-	it.CodeAddress = expression.Imm(uint64(baseAddr))
+	it := amd.NewInterpreterWithCodeAt(b, expression.Imm(uint64(baseAddr)))
 	for {
 		i, err := it.Step()
 		if errors.Is(err, io.EOF) {
@@ -359,8 +397,7 @@ func (x *x86Extractor) findFirstCall(b []byte, baseAddr libpf.Address) (libpf.Ad
 
 // Return true if the code in b calls targetCall.
 func (x *x86Extractor) callExists(b []byte, baseAddr, targetCall libpf.Address) (bool, error) {
-	it := amd.NewInterpreterWithCode(b)
-	it.CodeAddress = expression.Imm(uint64(baseAddr))
+	it := amd.NewInterpreterWithCodeAt(b, expression.Imm(uint64(baseAddr)))
 	for {
 		i, err := it.Step()
 
@@ -390,8 +427,7 @@ func (x *x86Extractor) callExists(b []byte, baseAddr, targetCall libpf.Address) 
 //
 //nolint:lll
 func (x *x86Extractor) find2ndArgTo2ndPushClosureCall(b []byte, baseAddr, targetCall libpf.Address) (libpf.Address, error) {
-	it := amd.NewInterpreterWithCode(b)
-	it.CodeAddress = expression.Imm(uint64(baseAddr))
+	it := amd.NewInterpreterWithCodeAt(b, expression.Imm(uint64(baseAddr)))
 	callsLeft := 2
 
 	for {
@@ -417,7 +453,7 @@ func (x *x86Extractor) find2ndArgTo2ndPushClosureCall(b []byte, baseAddr, target
 			continue
 		}
 		// Each LEA $disp(%rip), %rsi the interpreter has executed sets RSI to
-		// a concrete absolute address (CodeAddress + pc_after_lea + disp).
+		// a concrete absolute address (baseAddr + pc_after_lea + disp).
 		// Read whatever RSI currently holds; if the immediate-preceding LEA
 		// canonicalized to an Imm it will match.
 		rsiCap := expression.NewImmediateCapture("rsi")
@@ -500,8 +536,7 @@ func (x *x86Extractor) find3rdArgToLibPreregCall(b []byte, baseAddr libpf.Addres
 	// libluajit-5.1.so[0x700dd] <+189>: movl   $0x12, %edx
 	// libluajit-5.1.so[0x700e2] <+194>: leaq   0x9b0a(%rip), %rsi
 	// libluajit-5.1.so[0x700e9] <+201>: callq  0x9af0         ; symbol stub for: lua_pushlstring
-	it := amd.NewInterpreterWithCode(b)
-	it.CodeAddress = expression.Imm(uint64(baseAddr))
+	it := amd.NewInterpreterWithCodeAt(b, expression.Imm(uint64(baseAddr)))
 	err := skipCallsAABA(it, baseAddr)
 	if err != nil {
 		return 0, err
@@ -547,8 +582,7 @@ func (x *x86Extractor) find3rdArgToLibPreregCall(b []byte, baseAddr libpf.Addres
 // bbbe:	48 83 c4 08          	add    $0x8,%rsp
 // bbc2:	c3                   	ret
 func (x *x86Extractor) find4thArgToLibRegCall(b []byte, baseAddr libpf.Address) (libpf.Address, error) {
-	it := amd.NewInterpreterWithCode(b)
-	it.CodeAddress = expression.Imm(uint64(baseAddr))
+	it := amd.NewInterpreterWithCodeAt(b, expression.Imm(uint64(baseAddr)))
 	// luaopen_jit_util's body is: set up call args (RCX via either
 	// `lea $rip-rel, %rcx` or `mov $imm, %ecx`), then call lj_lib_register.
 	// Step until that CALL, then read RCX symbolically.

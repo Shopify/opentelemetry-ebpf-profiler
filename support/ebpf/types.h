@@ -1,8 +1,6 @@
 // Provides type definitions shared by the eBPF and Go components
 
-#ifndef OPTI_TYPES_H
-#define OPTI_TYPES_H
-
+#pragma once
 #include "errors.h"
 #include "kernel.h"
 
@@ -271,18 +269,6 @@ enum {
   // number of times an unwind_info_array index was invalid
   metricID_UnwindNativeErrBadUnwindInfoIndex,
 
-  // number of failures to get TSD base for APM correlation
-  metricID_UnwindApmIntErrReadTsdBase,
-
-  // number of failures read the APM correlation pointer
-  metricID_UnwindApmIntErrReadCorrBufPtr,
-
-  // number of failures read the APM correlation buffer
-  metricID_UnwindApmIntErrReadCorrBuf,
-
-  // number of successful reads of APM correlation info
-  metricID_UnwindApmIntReadSuccesses,
-
   // number of attempted Dotnet unwinds
   metricID_UnwindDotnetAttempts,
 
@@ -346,6 +332,12 @@ enum {
   // number of failures to read LuaJIT proc info
   metricID_UnwindLuaJITErrNoProcInfo,
 
+  // number of failures to read LuaJIT context pointer
+  metricID_UnwindLuaJITErrNoContext,
+
+  // number of failures in context pointer validity check
+  metricID_UnwindLuaJITErrLMismatch,
+
   // number of samples skipped because the process is too new
   metricID_SamplesSkippedProcessTooNew,
 
@@ -363,6 +355,18 @@ enum {
 
   // number of Go asmcgocall unwind failures
   metricID_UnwindGoAsmcgocallUnwindFailure,
+
+  // number of failures to read the thread context buffer pointer out of TLS
+  metricID_UnwindThreadContextErrReadTlsPtr,
+
+  // number of failures to read the thread context buffer, header or payload
+  metricID_UnwindThreadContextErrReadThreadCtxBuf,
+
+  // number of successful reads of thread context info
+  metricID_UnwindThreadContextReadSuccesses,
+
+  // number of thread context attribute payloads truncated to fit the buffer
+  metricID_UnwindThreadContextAttrsTruncated,
 
   //
   // Metric IDs above are for counters (cumulative values)
@@ -392,22 +396,21 @@ typedef enum TracePrograms {
   PROG_UNWIND_V8,
   PROG_UNWIND_DOTNET,
   PROG_UNWIND_DOTNET10,
-  PROG_GO_LABELS,
   PROG_UNWIND_BEAM,
   PROG_UNWIND_LUAJIT,
   NUM_TRACER_PROGS,
 } TracePrograms;
 
-// Maximum number of unique stack deltas needed on a system. This is based on
-// normal desktop /usr/bin/* and /usr/lib/*.so having about 9700 unique deltas.
-// Can be increased up to 2^15, see also STACK_DELTA_COMMAND_FLAG.
-#define UNWIND_INFO_MAX_ENTRIES 16384
+// Maximum number of unique stack deltas needed on a system. The maximum
+// we can use since STACK_DELTA_COMMAND_FLAG uses the top bit.
+#define UNWIND_INFO_MAX_ENTRIES 32768
 
 // TSDInfo contains data needed to extract Thread Specific Data (TSD) values
 typedef struct TSDInfo {
   // Offset is the pointer difference from "tpbase" pointer to the C-library
   // specific struct pthread's member containing the thread specific data:
-  // .tsd (musl) or .specific (glibc).
+  // .tsd (musl), .specific (glibc metadata), or the first block's data
+  // field (glibc disassembly).
   // Note: on x86_64 it's positive value, and arm64 it is negative value as
   // "tpbase" register has different purpose and pointer value per platform ABI.
   s16 offset;
@@ -415,32 +418,38 @@ typedef struct TSDInfo {
   // Typically 8 bytes on 64bit musl and 16 bytes on 64bit glibc
   u8 multiplier;
   // Indirect is a flag indicating if the "tpbase + Offset" points to a member
-  // which is a pointer the array (musl) and not the array itself (glibc).
+  // which is a pointer to a flat array (musl) rather than inline data.
   u8 indirect;
+  // Exclusive upper bound for keys. Must be initialized.
+  u16 keyLimit;
+  // Entries per block for two-level glibc lookup. Zero selects a flat array.
+  u8 blockEntries;
+  // Offset of the first entry's data field from the block pointer.
+  u8 dataOffset;
 } TSDInfo;
 
-// DTVInfo contains data needed to read Thread Local Storage (TLS) values, which
-// are located using the Dynamic Thread Vector (DTV).
-// DTV access is always indirect: TP+offset yields a pointer to the DTV array,
-// which must be dereferenced before indexing by module ID. This is true for
-// both glibc and musl (the DTV is a separately-allocated array, not inline
-// in the thread control block).
-typedef struct DTVInfo {
-  // Offset is the offset of the DTV pointer from the thread pointer base.
-  s16 offset;
-  // Multiplier is the size of each DTV entry in bytes.
-  u8 multiplier;
-} DTVInfo;
-
-// DotnetProcInfo is a container for the data needed to build stack trace for a dotnet process.
-typedef struct DotnetProcInfo {
-  u32 version;
-} DotnetProcInfo;
+// TLSVarInfo locates a thread-local variable at unwind time, covering both
+// static and dynamic TLS.
+typedef struct TLSVarInfo {
+  // TP-relative when dtv_pos is 0, else within the module's TLS block.
+  // Signed because variant II puts the static block below the thread pointer.
+  s32 tls_offset;
+  // Byte offset of the module's entry in the DTV array, that is its TLS module
+  // ID times the entry size. 0 for static TLS, and the only static/dynamic
+  // discriminant.
+  u32 dtv_pos;
+  // Offset of the DTV pointer from the thread pointer. Indirect on both glibc
+  // and musl: TP+dtv_offset holds a pointer to the DTV, which is allocated
+  // apart from the thread control block. Unused for static TLS.
+  s16 dtv_offset;
+  // Needed because a zeroed TLSVarInfo is otherwise a valid static descriptor:
+  // aarch64 musl gives tls_offset 0 to a library whose executable has no PT_TLS.
+  bool valid;
+} TLSVarInfo;
 
 // PerlProcInfo is a container for the data needed to build a stack trace for a Perl process.
 typedef struct PerlProcInfo {
   u64 stateAddr;
-  u32 version;
   TSDInfo tsdInfo;
   // Introspection data
   u16 interpreter_curcop, interpreter_curstackinfo;
@@ -454,8 +463,10 @@ typedef struct PyProcInfo {
   // The address of the autoTLSkey variable
   u64 autoTLSKeyAddr;
   u64 noneStructAddr;
-  u16 version;
-  s16 tls_offset;
+  // Location of _Py_tss_gilstate on Python 3.15+. It is invalid if
+  // _Py_tss_gilstate was not found, or if it is in dynamic TLS and the DTV
+  // layout was not known when this was filled in.
+  TLSVarInfo tls_tstate;
   TSDInfo tsdInfo;
   // The Python object member offsets
   u8 PyThreadState_frame;
@@ -497,39 +508,34 @@ typedef struct HotspotProcInfo {
 
 // RubyProcInfo is a container for the data needed to build a stack trace for a Ruby process.
 typedef struct RubyProcInfo {
-  // version of the Ruby interpreter.
-  u32 version;
-
-  // tls_offset holds TLS base + ruby_current_ec tls symbol, as an offset from tpbase.
-  // Signed because static TLS offsets (local exec model) are negative on x86_64.
-  s64 current_ec_tpbase_tls_offset;
-
-  // DTV-based TLS access for ruby_current_ec (fallback when TLSDESC unavailable)
-  DTVInfo dtv_info;
-  // Offset of ruby_current_ec within its module's TLS block
-  u64 current_ec_tls_offset;
-  // Runtime TLS module ID for libruby.so (from DTPMOD64 relocation, written by linker)
-  u32 tls_module_id;
+  // Locates ruby_current_ec. Invalid when it was not resolved, and for dynamic
+  // TLS until UpdateLibcInfo supplies the DTV layout; unwind_ruby then falls
+  // back to the ractor and global lookups.
+  TLSVarInfo tls_ec;
 
   // current_ctx_ptr holds the address of the symbol ruby_current_execution_context_ptr.
   u64 current_ctx_ptr;
 
-  // is reading gc state from objspace supported for this version?
-  bool has_objspace;
-
   // JIT regions, for detecting if a native PC was JIT
   u64 jit_start, jit_end;
 
+  // Address of rb_zjit_entry, or zero for builds without ZJIT.
+  // Its value can change after process attachment when ZJIT is enabled.
+  u64 zjit_entry_addr;
+
   // Offsets and sizes of Ruby internal structs
+
+  // rb_vm_struct offsets (before 4.1) and rb_ractor_struct offsets (4.1+)
+  u16 vm_objspace, ractor_objspace;
+
+  // rb_ractor_struct offset:
+  u16 running_ec;
 
   // rb_execution_context_struct offsets:
   u8 vm_stack, vm_stack_size, cfp, thread_ptr;
 
   // rb_thread_struct offsets
-  u8 thread_vm;
-
-  // rb_vm_struct offsets
-  u16 vm_objspace;
+  u8 thread_vm, thread_ractor;
 
   // rb_objspace offsets
   u8 objspace_flags, objspace_size_of_flags;
@@ -547,14 +553,24 @@ typedef struct RubyProcInfo {
   // https://github.com/ruby/ruby/blob/5445e0435260b449decf2ac16f9d09bae3cafe72/vm_core.h#L1136
   u8 size_of_value;
 
-  // rb_ractor_struct offset:
-  u16 running_ec;
+  // is reading gc state from objspace supported for this version?
+  bool has_objspace;
+
+  // is ruby too old to unwind native stack
+  bool no_native_resume;
+
+  // Ruby 4.1+ uses per-ractor objspace, 5-bit imemo mask, and bit 6 during_gc
+  bool is_ruby_41;
 
 } RubyProcInfo;
 
 // V8ProcInfo is a container for the data needed to build a stack trace for a V8 process.
+// Fields are ordered by size so that there is no padding between them.
 typedef struct V8ProcInfo {
-  u32 version;
+  // Address of IsolateGroup::default_isolate_group_. It is read at unwind time
+  // as V8 only sets it in V8::Initialize(), which may be after attach.
+  u64 default_isolate_group_addr;
+  u32 js_dispatch_table_offset;
   // Introspection data
   u16 type_JSFunction_first, type_JSFunction_last, type_Code, type_SharedFunctionInfo;
   u8 off_HeapObject_map, off_Map_instancetype, off_JSFunction_code, off_JSFunction_shared;
@@ -562,6 +578,7 @@ typedef struct V8ProcInfo {
   u8 off_Code_instruction_start, off_Code_instruction_size, off_Code_flags;
   u8 fp_marker, fp_function, fp_bytecode_offset;
   u8 codekind_shift, codekind_mask, codekind_baseline;
+  u8 leaptiering;
 } V8ProcInfo;
 
 // BEAMProcInfo is a container for the data needed to build a stack trace for a BEAM process.
@@ -575,67 +592,109 @@ typedef struct BEAMProcInfo {
   u8 ranges_sizeof;
 } BEAMProcInfo;
 
-// Stub until we land the full LuaJIT interpreter.
 typedef struct LuaJITProcInfo {
-  u8 dummy;
+  u16 g2dispatch;
+  u16 cur_L_offset;
+  u16 cframe_size_jit;
+  // Offset of jit_base within global_State (relative to G). NOT necessarily
+  // adjacent to cur_L: some LuaJIT builds (e.g. tarantool) insert a mem_L field
+  // between cur_L and jit_base. OpenResty/luajit2 has jit_base right after cur_L.
+  u16 g2jitbase;
+  // How to step over the interpreter's C frame on the native handback, taken
+  // from the interpreter region's own stack delta (.eh_frame) instead of the
+  // hardcoded LUAJIT_CFRAME_SPACE (which is wrong for tarantool). cframe_size_interp
+  // is the CFA offset (param); interp_fp is 1 when it is frame-pointer based
+  // (arm64: CFA = fp + param) vs SP based (x86: CFA = sp + param). 0 = use default.
+  u16 cframe_size_interp;
+  u16 interp_fp;
 } LuaJITProcInfo;
 
 // COMM_LEN defines the maximum length we will receive for the comm of a task.
 #define COMM_LEN 16
 
-// 128-bit APM trace ID.
-typedef union ApmTraceID {
+// 128-bit trace ID.
+typedef union TraceID {
   u8 raw[16];
   struct {
     u64 lo;
     u64 hi;
   } as_int;
-} ApmTraceID;
+} TraceID;
 
-_Static_assert(sizeof(ApmTraceID) == 16, "unexpected trace ID size");
+_Static_assert(sizeof(TraceID) == 16, "unexpected trace ID size");
 
-// 64-bit APM transaction / span ID.
-typedef union ApmSpanID {
+// 64-bit span ID.
+typedef union SpanID {
   u8 raw[8];
   u64 as_int;
-} ApmSpanID;
+} SpanID;
 
-_Static_assert(sizeof(ApmSpanID) == 8, "unexpected trace ID size");
+_Static_assert(sizeof(SpanID) == 8, "unexpected span ID size");
 
 typedef struct __attribute__((packed)) SpanTraceInfo {
-  ApmTraceID trace_id;
-  ApmSpanID span_id;
+  TraceID trace_id;
+  SpanID span_id;
 } SpanTraceInfo;
 
-// Defines the format of the APM correlation TLS buffer.
-//
-// Specification:
-// https://github.com/elastic/apm/blob/bd5fa9c1/specs/agents/universal-profiling-integration.md#thread-local-storage-layout
-typedef struct __attribute__((packed)) ApmCorrelationBuf {
-  u16 layout_minor_ver;
+// Thread context buffer an instrumented process publishes through the
+// otel_thread_ctx_v1 thread-local, per OTEP #4947. The attribute payload
+// follows it.
+typedef struct __attribute__((packed)) ThreadContextBuf {
+  TraceID trace_id;
+  SpanID span_id;
+  // 0 while the writer is mid-update.
   u8 valid;
-  u8 trace_present;
-  u8 trace_flags;
-  ApmTraceID trace_id;
-  ApmSpanID span_id;
-  ApmSpanID transaction_id;
-} ApmCorrelationBuf;
+  u8 _reserved;
+  // Payload length in bytes.
+  u16 attrs_data_size;
+} ThreadContextBuf;
 
-#define CUSTOM_LABEL_MAX_KEY_LEN COMM_LEN
-// Big enough to hold UUIDs, etc.
-#define CUSTOM_LABEL_MAX_VAL_LEN 48
+typedef struct GolangLabel {
+  u8 key[16];
+  u8 val[48];
+} GolangLabel;
 
-typedef struct CustomLabel {
-  u8 key[CUSTOM_LABEL_MAX_KEY_LEN];
-  u8 val[CUSTOM_LABEL_MAX_VAL_LEN];
-} CustomLabel;
+// Maximum Golang labels to recover
+#define MAX_GO_LABELS 10
 
-#define MAX_CUSTOM_LABELS 10
+// Maximum size used for frame data entries. This limits the number
+// of frames we can unwind, but also increases the memory needed for
+// buffering everything. The 3kB entries here is chosen to allow
+// about 1024 frames in a trace to be sent.
+#define MAX_FRAME_DATA_SZ sizeof(u64[3072])
 
-typedef struct CustomLabelsArray {
-  unsigned len;
-  CustomLabel labels[MAX_CUSTOM_LABELS];
-} CustomLabelsArray;
+// Maximum size used for Go labels.
+#define MAX_GO_LABEL_DATA_SZ sizeof(GolangLabel[MAX_GO_LABELS])
+
+// Maximum size used for thread context labels.
+// OTEP #4947 recommends keeping the entire thread context record within 640 bytes,
+// so this budget accommodates the recommended attribute payload.
+// https://github.com/open-telemetry/opentelemetry-specification/blob/main/oteps/profiles/4947-thread-ctx.md#thread-local-context-record
+#define MAX_THREAD_LABEL_DATA_SZ 640
+
+// Bytes reserved after frames, shared by thread context and Go labels. Usually,
+// a process should have only one of these label sources. The reserve is the
+// larger of their limits, guaranteeing one full payload from either source
+// even when frame data is full. Both sections can also use unused frame-data
+// space, so both usually fit when present.
+// unwind_stop writes Go labels first, since Go usually hosts the process.
+// Thread context labels use the remaining space and are omitted if their
+// payload, capped at MAX_THREAD_LABEL_DATA_SZ, does not fit.
+#define MAX_FRAME_TRAILER_DATA_SZ                                                                  \
+  (MAX_GO_LABEL_DATA_SZ > MAX_THREAD_LABEL_DATA_SZ ? MAX_GO_LABEL_DATA_SZ                          \
+                                                   : MAX_THREAD_LABEL_DATA_SZ)
+
+// The variable data portion of trace layout as:
+//   u64          context_value[];
+//   u64          kernel_frame[];
+//   u64          frame_data[];
+//   GolangLabel  golang_labels[];
+//   u8           thread_labels[];
+// The length of each dynamic portion is determined by the subsequent
+// Trace.*_end pointers. The _end pointers are byte aligned for accurate
+// length, but subsequent section start is aligned to 64-bits. Zero means absent.
+typedef u8 __attribute__((aligned(8))) TraceData[MAX_FRAME_DATA_SZ + MAX_FRAME_TRAILER_DATA_SZ];
+_Static_assert(sizeof(TraceData) % 8 == 0, "wrong size for TraceData");
 
 // Container for a stack trace
 typedef struct Trace {
@@ -645,46 +704,50 @@ typedef struct Trace {
   // The thread ID
   // NOTE: Confusingly, this is what Linux calls "pid".
   u32 tid;
-  // Monotonic kernel time in nanosecond precision.
+  // Capture time in nanoseconds on CLOCK_BOOTTIME (bpf_ktime_get_boot_ns). Unlike
+  // CLOCK_MONOTONIC this clock keeps advancing while the system is suspended.
   u64 ktime;
   // The current COMM of the thread of this Trace.
   u8 comm[COMM_LEN];
-  // APM transaction ID or all-zero if not present.
-  ApmSpanID apm_transaction_id;
-  // APM trace ID or all-zero if not present.
-  ApmTraceID apm_trace_id;
-  // Custom Labels
-  CustomLabelsArray custom_labels;
-  // The number of frame_data elements present.
-  u16 frame_data_len;
-  // The number of frames present.
-  u16 num_frames;
-  // The number of kernel stack frames at the start of frame_data.
-  // These are raw u64 addresses from bpf_get_stack(), not encoded frames.
-  u16 num_kernel_frames;
-
-  // origin indicates the source of the trace and it is set as
-  // RODATA variable at load time.
-  u16 origin;
-
-  // value stores context-specific data that was collected with the stack.
-  // e.g. time in nanoseconds for off-CPU traces
-  u64 value;
+  // Span ID or all-zero if not present.
+  SpanID span_id;
+  // Trace ID or all-zero if not present.
+  TraceID trace_id;
 
   // The CPU that captured this trace.
   u32 cpu_id;
 
-  // The frame data of the stack trace. Each frame is variable length.
-  // Frame is currently 2-3 entries long. This array size limits the
-  // number of frames we can unwind, but also increases the memory
-  // needed for buffering everything. The 3kB entries here is chosen
-  // to allow about 1024 frames in a trace to be sent.
-  u64 frame_data[3072];
+  // Variable data offsets
+  // context_value_end marks the end of the origin-specific context values,
+  // pushed by push_context_values before unwinding. The first entry, if any, is
+  // the primary profile value (e.g. off-CPU time in nanoseconds); origins
+  // without a value (e.g. sampling) push none. Userspace exposes them as
+  // libpf.EbpfTrace.ContextValues.
+  u16 context_value_end;
+  u16 kernel_frame_end;
+  u16 frame_data_end;
+  u16 golang_label_end;
+  u16 thread_label_end;
+  u16 variable_data_end;
 
-  // NOTE: both send_trace in BPF and loadBpfTrace in UM code require `frame_data`
+  // The number of (variable length) frames present.
+  u16 num_frames;
+  // origin indicates the source of the trace and it is set as
+  // RODATA variable at load time.
+  u16 origin;
+
+  // NOTE: both send_trace in BPF and loadBpfTrace in UM code require `variable_data`
   // to be the last item in the struct. When sending via the ringbuffer, only the
-  // 'frame_data_len' elements of 'frame_data' are sent.
+  // elements up to 'variable_data_end' are sent.
+#ifndef EBPF_TRACE_HEADER_ONLY
+  TraceData variable_data;
+#endif
 } Trace;
+
+// Trace can be defined with or without TraceData, and the offsetof variable_data
+// is expected to match sizeof the header portion. This holds true as long as the
+// alignment of the struct and the field matches. See tracer/tracer.go.
+_Static_assert(_Alignof(Trace) == _Alignof(TraceData), "Trace alignment mismatch");
 
 // Container for unwinding state
 typedef struct UnwindState {
@@ -700,9 +763,9 @@ typedef struct UnwindState {
       // The per-CPU registers which are not unwound, but needed to be accessed
       // on leaf frames.
 #if defined(__x86_64__)
-      u64 rax, rdi, r8, r9, r11, r13, r15;
+      u64 rax, rdi, r8, r9, r11, r13, r15, r14;
 #elif defined(__aarch64__)
-      u64 r20, r22, r28;
+      u64 r20, r22, r28, r7;
 #endif
     };
   };
@@ -777,6 +840,59 @@ typedef struct RubyUnwindState {
   bool jit_detected;
 } RubyUnwindState;
 
+typedef u64 TValue;
+
+// This layout hasn't changed over LuaJIT versions.
+typedef struct LJState {
+  void *glref;
+  void *dummy3;
+  TValue *base;     /* Base of currently executing function. */
+  TValue *top;      /* First free slot in the stack. */
+  TValue *maxstack; /* Last free slot in the stack. */
+  TValue *stack;    /* Stack base. */
+  void *openupval;  /* List of open upvalues in the stack. */
+  void *env;        /* Thread environment (table of globals). */
+  void *cframe;     /* End of C stack frame chain. */
+} LJState;
+
+// These two are always adjacent, cur_L offset comes from HA.
+typedef struct LJGlobalPart {
+  void *cur_L;
+  TValue *jit_base;
+} LJGlobalPart;
+
+// Part of a function we need access to, skips first 8 bytes.  Again
+// this layout (from GCfuncL type) hasn't changed in the history of openresty.
+typedef struct LJFuncPart {
+  u8 marked;
+  u8 gct;
+  u8 ffid;
+  u8 nupvalues;
+  u32 dummy;
+  void *env;
+  void *gclist;
+  void *pc; // BCIns* to end of GCproto (i.e. startpc)
+} LJFuncPart;
+
+typedef struct LJScratchSpace {
+  LJState L;
+  LJGlobalPart G;
+  LJFuncPart f;
+  void *G_to_report;
+  u32 *prev_proto;
+  u32 prev_pc;
+} LJScratchSpace;
+
+typedef struct LJUnwindState {
+  TValue *frame;
+  TValue *prevframe;
+  void *L_ptr;
+  // If we have intertwined interpreter and native frames use cframe to track we have more
+  // jumps back to native unwinder to do.
+  void *cframe;
+  bool is_jit;
+} LJUnwindState;
+
 // Container for additional scratch space needed by the HotSpot unwinder.
 typedef struct DotnetUnwindScratchSpace {
   // Buffer to read nibble map to locate code start. One map entry allows seeking backwards
@@ -834,11 +950,14 @@ struct GoSlice {
   s64 cap;
 };
 
-// https://github.com/golang/go/blob/6885bad7dd/src/runtime/map.go#L109
+// https://github.com/golang/go/blob/6885bad7dd86880be6929c02085/src/internal/abi/map.go#L12
+#define GO_MAP_BUCKET_SIZE 8
+
+// https://github.com/golang/go/blob/6885bad7dd86880be6929c02085/src/runtime/map.go#L143
 typedef struct GoMapBucket {
-  char tophash[8];
-  struct GoString keys[8];
-  struct GoString values[8];
+  u8 tophash[GO_MAP_BUCKET_SIZE];
+  struct GoString keys[GO_MAP_BUCKET_SIZE];
+  struct GoString values[GO_MAP_BUCKET_SIZE];
   void *overflow;
 } GoMapBucket;
 
@@ -851,12 +970,11 @@ typedef struct GoRuntimeOffsets {
   u32 hmap_log2_bucket_count;
   u32 hmap_buckets;
   s32 tls_offset;
+  u32 sched_sp_off;
+  u32 sched_pc_off;
+  u32 sched_lr_off;
   u32 sched_bp_off;
 } GoRuntimeOffsets;
-
-typedef struct CustomLabelsState {
-  void *go_m_ptr;
-} CustomLabelsState;
 
 // Container for additional scratch space needed by the Go unwinder.
 typedef struct GoUnwindScratchSpace {
@@ -880,8 +998,8 @@ typedef struct PerCPURecord {
   PHPUnwindState phpUnwindState;
   // The current Ruby unwinder state.
   RubyUnwindState rubyUnwindState;
-  // State for Go and Native custom labels
-  CustomLabelsState customLabelsState;
+  // The current LuaJIT unwinder state.
+  LJUnwindState luajitUnwindState;
   // Per-process Go runtime offsets, preloaded once per trace from go_procs in
   // collect_trace. m_offset is always non-zero for a Go process.
   GoRuntimeOffsets goOffsets;
@@ -896,10 +1014,12 @@ typedef struct PerCPURecord {
     PythonUnwindScratchSpace pythonUnwindScratch;
     // Scratch space for the Go unwinder
     GoUnwindScratchSpace goUnwindScratch;
+    // Scratch space for the LuaJIT unwinder
+    LJScratchSpace luajitUnwindScratch;
     // Go labels scratch
     GoMapBucket goMapBucket;
     // Scratch for Go 1.24 labels
-    struct GoString labels[MAX_CUSTOM_LABELS * 2];
+    struct GoString goLabels[MAX_GO_LABELS * 2];
     // Signal frame registers for unwind_one_frame (avoids 272-byte stack alloc on arm64).
     // Sized to match the kernel rt_sigframe register array for the target architecture.
 #if defined(__x86_64__)
@@ -919,6 +1039,8 @@ typedef struct PerCPURecord {
   // usesAnonymousMappings is copied from the per-PID marker in
   // pid_page_to_mapping_info during trace initialization.
   bool usesAnonymousMappings;
+
+  int initialUnwinder;
 } PerCPURecord;
 
 // https://github.com/torvalds/linux/blob/e9a6fb0bcdd7609be6969112f3fbfcce3b1d4a7c/include/linux/percpu.h#L24C39-L24C47
@@ -953,15 +1075,13 @@ typedef struct UnwindInfo {
 #define UNWIND_REG_X86_R15 12
 
 // Flag to indicate a command (used inside Go stack delta generation only)
-#define UNWIND_FLAG_COMMAND     (1 << 0)
+#define UNWIND_FLAG_COMMAND   (1 << 0)
 // Flag to indicate that a full LR+FR frame is present on aarch64
-#define UNWIND_FLAG_FRAME       (1 << 1)
+#define UNWIND_FLAG_FRAME     (1 << 1)
 // Flag to indicate that unwinding is valid on leaf frames only (uses untracked register)
-#define UNWIND_FLAG_LEAF_ONLY   (1 << 2)
+#define UNWIND_FLAG_LEAF_ONLY (1 << 2)
 // Flag to indicate that the resolve CFA value should be dereferenced
-#define UNWIND_FLAG_DEREF_CFA   (1 << 3)
-// Flag to indicate that the return address is in a register
-#define UNWIND_FLAG_REGISTER_RA (1 << 4)
+#define UNWIND_FLAG_DEREF_CFA (1 << 3)
 
 // If flags has UNWIND_FLAG_DEREF_CFA set, the lowest bits of 'param' are used
 // as second adder as post-deref operation. This contains the mask for that.
@@ -977,16 +1097,60 @@ typedef struct UnwindInfo {
 //  7 bits  the difference to next 'addrLow'
 #define MERGEOPCODE_NEGATIVE 0x80
 
-// An array entry that we will bsearch into that keeps address and stack unwind
-// info, per executable.
+// StackDelta an array entry that we will bsearch into that keeps address and stack
+// unwind info, per executable.
 typedef struct StackDelta {
   u16 addrLow;    // the low 16-bits of the ELF virtual address to which this stack delta applies
   u16 unwindInfo; // index of UnwindInfo, or UNWIND_COMMAND_* if STACK_DELTA_COMMAND_FLAG is set
 } StackDelta;
 
+// StackDeltaPair is the ebpf array map entry for stack deltas: the kernel
+// rounds the element size up to 8 bytes, so pack two deltas into one element.
+typedef struct StackDeltaPair {
+  StackDelta first;
+  StackDelta second;
+} StackDeltaPair;
+
+// StackDeltaPageDesc locates the stack deltas of a single 64kB page in the
+// per-executable stack delta array. Page slices are padded to pair boundaries,
+// so the bsearch compares pair first elements only.
+typedef struct StackDeltaPageDesc {
+  u32 firstPair;    // absolute index of the first StackDeltaPair of the page slice
+  u16 numPairs;     // number of StackDeltaPair entries in the page slice
+  u16 fallbackInfo; // unwind info covering the addresses below the page's first own delta
+} StackDeltaPageDesc;
+
+_Static_assert(sizeof(struct StackDelta) == 4, "StackDelta must be a u16 pair");
+_Static_assert(
+  sizeof(struct StackDeltaPair) == 8, "StackDeltaPair must pack two StackDelta entries");
+_Static_assert(
+  sizeof(struct StackDeltaPageDesc) == sizeof(struct StackDeltaPair),
+  "StackDeltaPageDesc and StackDeltaPair sizes must equal");
+
+// StackDeltaMeta locates the stack delta data of an executable in the nested
+// stack delta maps: the inner map holds the page descriptors first, and the
+// stack delta pairs after them. All values fit 32 bits: the page numbers are
+// 64kB offsets of the user space text, and the mapID is bounded by
+// STACK_DELTA_BUCKET_LARGEST.
+typedef struct StackDeltaMeta {
+  u32 firstPage; // page number of the first StackDeltaPageDesc entry
+  u32 numPages;  // number of StackDeltaPageDesc entries
+  u32 mapID;     // outer map bucket that holds the inner map with the data
+} StackDeltaMeta;
+
+_Static_assert(sizeof(struct StackDeltaMeta) == 12, "StackDeltaMeta must pack to 12 bytes");
+
 // unwindInfo flag indicating that the value is UNWIND_COMMAND_* value and not an index to
 // the unwind info array.
-#define STACK_DELTA_COMMAND_FLAG 0x8000
+#define STACK_DELTA_COMMAND_FLAG 0x8000UL
+
+// Commands carrying this bit are implemented by the native unwinder only. The combined
+// interpreter+native programs report such a frame to their caller instead of unwinding it
+// themselves, so that the implementation is not inlined into them. Keeping this a property
+// of the command means a new native-only command cannot forget to opt in.
+// Only meaningful when STACK_DELTA_COMMAND_FLAG is set, so it does not reduce the index
+// space of the unwind info array.
+#define STACK_DELTA_NATIVE_COMMAND_BIT 0x4000UL
 
 // Unsupported or no value for the register
 #define UNWIND_COMMAND_INVALID       0
@@ -1000,29 +1164,18 @@ typedef struct StackDelta {
 #define UNWIND_COMMAND_FRAME_POINTER 4
 // Cross the Go runtime.asmcgocall stack-switch boundary (arm64) by reading the
 // goroutine saved context from gobuf
-#define UNWIND_COMMAND_GO_ASMCGOCALL 5
-
-// StackDeltaPageKey is the look up key for stack delta page map.
-typedef struct StackDeltaPageKey {
-  u64 fileID;
-  u64 page;
-} StackDeltaPageKey;
-
-// StackDeltaPageInfo contains information of stack delta page so the correct map
-// and range of StackDelta entries can be found.
-typedef struct StackDeltaPageInfo {
-  u32 firstDelta;
-  u16 numDeltas;
-  u16 mapID;
-} StackDeltaPageInfo;
+#define UNWIND_COMMAND_GO_ASMCGOCALL (STACK_DELTA_NATIVE_COMMAND_BIT | 5)
+// Unwind past Go runtime.morestack by reading the caller registers it saved
+// into the goroutine's gobuf
+#define UNWIND_COMMAND_GO_MORESTACK  (STACK_DELTA_NATIVE_COMMAND_BIT | 6)
 
 // Keep stack deltas in 64kB pages to limit search space and to fit the low address
 // bits into the addrLow field of struct StackDelta.
-#define STACK_DELTA_PAGE_BITS 16
+#define STACK_DELTA_PAGE_BITS 16UL
 
 // The binary mask for STACK_DELTA_PAGE_BITS, which can be used to and/nand an address
 // for its page number and offset within that page.
-#define STACK_DELTA_PAGE_MASK ((1 << STACK_DELTA_PAGE_BITS) - 1)
+#define STACK_DELTA_PAGE_MASK ((1UL << STACK_DELTA_PAGE_BITS) - 1)
 
 // In order to determine whether a given PC falls into the main interpreter loop
 // of an interpreter, we need to store some data: The lower boundary of the loop,
@@ -1043,7 +1196,8 @@ typedef struct OffsetRange {
 // SystemAnalysis is the structure in system_analysis map
 typedef struct SystemAnalysis {
   u64 address;
-  u32 pid;
+  u32 size;
+  u32 tid;
   s32 err;
   u8 code[128];
 } SystemAnalysis;
@@ -1056,6 +1210,25 @@ typedef struct Event {
 
 // Event types that notifications are sent for through event_send_trigger.
 #define EVENT_TYPE_GENERIC_PID 1
+
+// PID namespace translation modes.
+enum PIDNamespaceTranslationMode {
+  PID_NS_TRANSLATION_MODE_NONE      = 0,
+  PID_NS_TRANSLATION_MODE_EXACT     = 1,
+  PID_NS_TRANSLATION_MODE_RECURSIVE = 2,
+};
+
+// PIDNamespaceLayout contains kernel structure offsets used to translate PIDs from descendant
+// namespaces.
+typedef struct PIDNamespaceLayout {
+  u32 task_thread_pid_offset;
+  u32 pid_level_offset;
+  u32 pid_numbers_offset;
+  u32 upid_size;
+  u32 upid_nr_offset;
+  u32 upid_ns_offset;
+  u32 pid_namespace_inum_offset;
+} PIDNamespaceLayout;
 
 // PIDPage represents the key of the eBPF map pid_page_to_mapping_info.
 typedef struct PIDPage {
@@ -1110,8 +1283,8 @@ typedef struct PIDPageMappingInfo {
 #define PSR_MODE_MASK  0x0000000f
 #define PSR_MODE_EL0t  0x00000000
 
-typedef struct ApmIntProcInfo {
-  u64 tls_offset;
-} ApmIntProcInfo;
-
-#endif // OPTI_TYPES_H
+// ThreadContextProcInfo is a container for the data needed to locate the
+// thread context TLS variable of a process.
+typedef struct ThreadContextProcInfo {
+  TLSVarInfo tls;
+} ThreadContextProcInfo;

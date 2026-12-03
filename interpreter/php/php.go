@@ -164,8 +164,8 @@ func determinePHPVersion(ef *pfelf.File) (uint32, error) {
 		return 0, errors.New("no RO data")
 	}
 
-	rdr := pfbufio.GetReader()
-	defer pfbufio.PutReader(rdr)
+	rdr := pfbufio.Reader{}
+	defer rdr.Release()
 
 	needle := []byte("X-Powered-By: PHP/")
 	for _, seg := range ef.ROData {
@@ -254,7 +254,9 @@ func determineVMKind(ef *pfelf.File) (uint, error) {
 }
 
 func GetLoader(_ Config) interpreter.Loader {
-	return loader
+	return interpreter.NewLoader(loader, []interpreter.InterpreterResource{
+		{MapName: BPFMapName, ProgID: uint32(support.ProgUnwindPHP), ProgName: "unwind_php"},
+	})
 }
 
 func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpreter.Data, error) {

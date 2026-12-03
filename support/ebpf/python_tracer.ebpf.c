@@ -21,7 +21,7 @@ struct pt_regs;
 // we require in order to build the stack trace
 struct py_procs_t {
   __uint(type, BPF_MAP_TYPE_HASH);
-  __type(key, pid_t);
+  __type(key, u32);
   __type(value, PyProcInfo);
   __uint(max_entries, 1024);
 } py_procs SEC(".maps");
@@ -70,13 +70,19 @@ static EBPF_INLINE ErrorCode process_python_frame(
 
   // Read PyFrameObject
   if (bpf_probe_read_user(pss->frame, sizeof(pss->frame), py_frameobject)) {
-    DEBUG_PRINT("Failed to read PyFrameObject 0x%lx", (unsigned long)py_frameobject);
+    DEBUG_PRINT("Failed to read PyFrameObject 0x%lx", (u64)py_frameobject);
     increment_metric(metricID_UnwindPythonErrBadFrameCodeObjectAddr);
     return ERR_PYTHON_BAD_FRAME_OBJECT_ADDR;
   }
 
   void *py_codeobject = *(void **)(&pss->frame[pyinfo->PyFrameObject_f_code]);
   *py_frameobjectptr  = *(void **)(&pss->frame[pyinfo->PyFrameObject_f_back]);
+
+  // Python 3.14 stores f_executable as a _PyStackRef, whose low bit can mark
+  // references to immortal objects. Earlier versions use aligned PyObject pointers,
+  // so clearing the tag is a no-op for them.
+  // https://github.com/python/cpython/commit/b2afe2aae487ebf89897e22c01d9095944fd334f
+  py_codeobject = (void *)((u64)py_codeobject & ~1ULL);
 
   // Stop unwinding if `f_executable` is None. See comment when getting the
   // ´noneStruct´ address in python.go for details.
@@ -127,8 +133,8 @@ static EBPF_INLINE ErrorCode process_python_frame(
   if (!py_codeobject) {
     DEBUG_PRINT(
       "Null codeobject for PyFrameObject 0x%lx 0x%lx",
-      (unsigned long)py_frameobject,
-      (unsigned long)(py_frameobject + pyinfo->PyFrameObject_f_code));
+      (u64)py_frameobject,
+      (u64)py_frameobject + pyinfo->PyFrameObject_f_code);
     increment_metric(metricID_UnwindPythonZeroFrameCodeObject);
     goto push_frame;
   }
@@ -144,7 +150,7 @@ static EBPF_INLINE ErrorCode process_python_frame(
 
   // Read PyCodeObject
   if (bpf_probe_read_user_with_test_fault(pss->code, sizeof(pss->code), py_codeobject)) {
-    DEBUG_PRINT("Failed to read PyCodeObject at 0x%lx", (unsigned long)(py_codeobject));
+    DEBUG_PRINT("Failed to read PyCodeObject at 0x%lx", (u64)py_codeobject);
     increment_metric(metricID_UnwindPythonErrBadCodeObjectArgCountAddr);
     // Push the frame with the code object address so the agent can try to
     // read it in userspace (which can take page faults unlike BPF).
@@ -154,10 +160,10 @@ static EBPF_INLINE ErrorCode process_python_frame(
     goto push_frame;
   }
 
-  int py_argcount       = *(int *)(&pss->code[pyinfo->PyCodeObject_co_argcount]);
-  int py_kwonlyargcount = *(int *)(&pss->code[pyinfo->PyCodeObject_co_kwonlyargcount]);
-  int py_flags          = *(int *)(&pss->code[pyinfo->PyCodeObject_co_flags]);
-  int py_firstlineno    = *(int *)(&pss->code[pyinfo->PyCodeObject_co_firstlineno]);
+  u32 py_argcount       = *(u32 *)(&pss->code[pyinfo->PyCodeObject_co_argcount]);
+  u32 py_kwonlyargcount = *(u32 *)(&pss->code[pyinfo->PyCodeObject_co_kwonlyargcount]);
+  u32 py_flags          = *(u32 *)(&pss->code[pyinfo->PyCodeObject_co_flags]);
+  u32 py_firstlineno    = *(u32 *)(&pss->code[pyinfo->PyCodeObject_co_firstlineno]);
 
   codeobject_id =
     (py_argcount << 25) + (py_kwonlyargcount << 18) + (py_flags << 10) + py_firstlineno;
@@ -166,7 +172,7 @@ static EBPF_INLINE ErrorCode process_python_frame(
   lineno  = py_encode_lineno(codeobject_id, (u32)py_f_lasti);
 
 push_frame:
-  DEBUG_PRINT("Pushing Python %lx %lu", (unsigned long)file_id, (unsigned long)lineno);
+  DEBUG_PRINT("Pushing Python %lx %lu", file_id, lineno);
   ErrorCode error = push_python(&record->state, trace, file_id, lineno);
   if (error) {
     DEBUG_PRINT("failed to push python frame");
@@ -178,28 +184,31 @@ push_frame:
 
 // get_PyThreadState retrieves the PyThreadState* for the current thread.
 //
-// Python 3.12 and earlier set the thread_state using pthread_setspecific with the key
-// stored in a global variable autoTLSkey.
-// Python 3.13+ uses a direct thread-local variable _Py_tss_tstate instead.
+// This is the thread state bound to the OS thread (the gilstate), which stays set
+// while the thread released the GIL. Python 3.14 and earlier set it using
+// pthread_setspecific with the key stored in a global variable autoTLSkey.
+// Python 3.15+ uses a direct thread-local variable _Py_tss_gilstate instead.
 static EBPF_INLINE ErrorCode get_PyThreadState(
   const PyProcInfo *pyinfo, void *tsd_base, void *autoTLSkeyAddr, void **thread_state)
 {
-  if (pyinfo->tls_offset != 0) {
-    if (bpf_probe_read_user(thread_state, sizeof(void *), tsd_base + pyinfo->tls_offset)) {
-      DEBUG_PRINT(
-        "Failed to read direct TLS at base 0x%lx offset %d",
-        (unsigned long)tsd_base,
-        pyinfo->tls_offset);
+  if (tls_var_valid(&pyinfo->tls_tstate)) {
+    switch (tls_read_var(&pyinfo->tls_tstate, tsd_base, thread_state)) {
+    case TLS_READ_OK: return ERR_OK;
+    case TLS_READ_ABSENT:
+      // The thread never entered libpython, so it has no thread state.
+      *thread_state = NULL;
+      return ERR_OK;
+    default:
+      DEBUG_PRINT("Failed to read _Py_tss_gilstate from TLS");
       increment_metric(metricID_UnwindPythonErrReadThreadStateAddr);
       return ERR_PYTHON_READ_THREAD_STATE_ADDR;
     }
-    return ERR_OK;
   }
 
-  // Python 3.12 and earlier: use pthread TLS
-  int key;
+  // Python 3.14 and earlier: use pthread TLS
+  u32 key;
   if (bpf_probe_read_user(&key, sizeof(key), autoTLSkeyAddr)) {
-    DEBUG_PRINT("Failed to read autoTLSkey from 0x%lx", (unsigned long)autoTLSkeyAddr);
+    DEBUG_PRINT("Failed to read autoTLSkey from 0x%lx", (u64)autoTLSkeyAddr);
     increment_metric(metricID_UnwindPythonErrBadAutoTlsKeyAddr);
     return ERR_PYTHON_BAD_AUTO_TLS_KEY_ADDR;
   }
@@ -220,10 +229,7 @@ static EBPF_INLINE ErrorCode get_PyFrame(const PyProcInfo *pyinfo, void **frame)
     increment_metric(metricID_UnwindPythonErrReadTsdBase);
     return ERR_PYTHON_READ_TSD_BASE;
   }
-  DEBUG_PRINT(
-    "TSD Base 0x%lx, autoTLSKeyAddr 0x%lx",
-    (unsigned long)tsd_base,
-    (unsigned long)pyinfo->autoTLSKeyAddr);
+  DEBUG_PRINT("TSD Base 0x%lx, autoTLSKeyAddr 0x%lx", (u64)tsd_base, pyinfo->autoTLSKeyAddr);
 
   // Get the PyThreadState from TSD
   void *py_tsd_thread_state;
@@ -244,7 +250,7 @@ static EBPF_INLINE ErrorCode get_PyFrame(const PyProcInfo *pyinfo, void **frame)
         frame, sizeof(void *), py_tsd_thread_state + pyinfo->PyThreadState_frame)) {
     DEBUG_PRINT(
       "Failed to read PyThreadState.frame at 0x%lx",
-      (unsigned long)(py_tsd_thread_state + pyinfo->PyThreadState_frame));
+      (u64)py_tsd_thread_state + pyinfo->PyThreadState_frame);
     increment_metric(metricID_UnwindPythonErrBadThreadStateFrameAddr);
     return ERR_PYTHON_BAD_THREAD_STATE_FRAME_ADDR;
   }
@@ -253,7 +259,7 @@ static EBPF_INLINE ErrorCode get_PyFrame(const PyProcInfo *pyinfo, void **frame)
     if (bpf_probe_read_user(frame, sizeof(void *), *frame + pyinfo->PyCFrame_current_frame)) {
       DEBUG_PRINT(
         "Failed to read _PyCFrame.current_frame at 0x%lx",
-        (unsigned long)(*frame + pyinfo->PyCFrame_current_frame));
+        (u64)*frame + pyinfo->PyCFrame_current_frame);
       increment_metric(metricID_UnwindPythonErrBadCFrameFrameAddr);
       return ERR_PYTHON_BAD_CFRAME_CURRENT_FRAME_ADDR;
     }
@@ -284,13 +290,14 @@ python_step_python(PerCPURecord *record, const PyProcInfo *pyinfo, void **py_fra
 }
 
 // python_step_native processes one native frame at an interpreter boundary
-// and updates *unwinder. Go frames are handed to PROG_UNWIND_NATIVE via *delegate_go.
+// and updates *unwinder. Native-only commands are handed to PROG_UNWIND_NATIVE via
+// *delegate_command.
 static EBPF_INLINE ErrorCode
-python_step_native(PerCPURecord *record, int *unwinder, bool *delegate_go)
+python_step_native(PerCPURecord *record, int *unwinder, bool *delegate_command)
 {
-  Trace *trace = &record->trace;
-  *unwinder    = PROG_UNWIND_STOP;
-  *delegate_go = false;
+  Trace *trace      = &record->trace;
+  *unwinder         = PROG_UNWIND_STOP;
+  *delegate_command = false;
 
   increment_metric(metricID_UnwindNativeAttempts);
   // ra is read before unwinding, which marks the frame non-leaf and overwrites it. The push
@@ -301,8 +308,8 @@ python_step_native(PerCPURecord *record, int *unwinder, bool *delegate_go)
   bool ra  = record->state.return_address;
 
   bool stop;
-  ErrorCode error = unwind_one_frame(record, &stop, delegate_go);
-  if (*delegate_go) {
+  ErrorCode error = unwind_one_frame(record, &stop, delegate_command);
+  if (*delegate_command) {
     *unwinder = PROG_UNWIND_NATIVE;
     return ERR_OK;
   }
@@ -321,6 +328,7 @@ python_step_native(PerCPURecord *record, int *unwinder, bool *delegate_go)
 // unwind_python is the entry point for tracing when invoked from the native tracer
 // or interpreter dispatcher. It does not reset the trace object and will append the
 // Python stack frames to the trace object for the current CPU.
+SEC("multi/unwind_python")
 static EBPF_INLINE int unwind_python(struct pt_regs *ctx)
 {
   PerCPURecord *record = get_per_cpu_record();
@@ -344,7 +352,6 @@ static EBPF_INLINE int unwind_python(struct pt_regs *ctx)
     goto exit;
   }
 
-  DEBUG_PRINT("Building Python stack for 0x%x", pyinfo->version);
   if (!record->pythonUnwindState.py_frame) {
     increment_metric(metricID_UnwindPythonAttempts);
     error = get_PyFrame(pyinfo, &record->pythonUnwindState.py_frame);
@@ -358,16 +365,16 @@ static EBPF_INLINE int unwind_python(struct pt_regs *ctx)
   {
     void *py_frame = record->pythonUnwindState.py_frame;
 
-    for (u32 t = 0; t < python_frames_per_program; t++) {
+    for (u64 t = 0; t < python_frames_per_program; t++) {
       // clang-format off
       switch (unwinder) {
       case PROG_UNWIND_PYTHON:
         error = python_step_python(record, pyinfo, &py_frame, &unwinder);
         break;
       case PROG_UNWIND_NATIVE: {
-        bool delegate_go = false;
-        error = python_step_native(record, &unwinder, &delegate_go);
-        if (delegate_go) {
+        bool delegate_command = false;
+        error = python_step_native(record, &unwinder, &delegate_command);
+        if (delegate_command) {
           goto save_python_cursor;
         }
         break;
@@ -387,7 +394,5 @@ static EBPF_INLINE int unwind_python(struct pt_regs *ctx)
 
 exit:
   record->state.unwind_error = error;
-  tail_call(ctx, unwinder);
-  return -1;
+  return tail_call(ctx, record, unwinder);
 }
-MULTI_USE_FUNC(unwind_python)

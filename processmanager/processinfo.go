@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"golang.org/x/sys/unix"
 
 	"go.opentelemetry.io/ebpf-profiler/internal/log"
@@ -33,7 +34,8 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
 	"go.opentelemetry.io/ebpf-profiler/lpm"
 	"go.opentelemetry.io/ebpf-profiler/process"
-	"go.opentelemetry.io/ebpf-profiler/processcontext"
+	"go.opentelemetry.io/ebpf-profiler/process/processcontext"
+	"go.opentelemetry.io/ebpf-profiler/processmanager/execinfomanager"
 	"go.opentelemetry.io/ebpf-profiler/reporter"
 	"go.opentelemetry.io/ebpf-profiler/support"
 	"go.opentelemetry.io/ebpf-profiler/times"
@@ -228,13 +230,15 @@ func (pm *ProcessManager) handleNewInterpreter(pr process.Process, bias libpf.Ad
 // for every attacher whose Match returns true for the given mapping.
 // Attach may be called multiple times for the same attacher if the process
 // has more than one matching mapping. The caller must hold pm.mu for writing.
-func (pm *ProcessManager) attachProbesForMapping(pr process.Process, m *process.RawMapping) {
+func (pm *ProcessManager) attachProbesForMapping(pr process.Process, m *process.RawMapping,
+	fileID libpf.FileID, elfRef *pfelf.Reference,
+) {
 	pid := pr.PID()
 	for _, a := range pm.probeAttachers {
 		if !a.Match(pr, m) {
 			continue
 		}
-		if err := a.Attach(pr, m); err != nil {
+		if err := a.Attach(pr, m, fileID, elfRef); err != nil {
 			log.Errorf("Failed to attach probe for PID %d, mapping %s: %v", pid, m.Path, err)
 			continue
 		}
@@ -394,11 +398,17 @@ var errInvalidVirtualAddress = errors.New("invalid ELF virtual address")
 func (pm *ProcessManager) newFrameMapping(pr process.Process, m *process.RawMapping,
 	anonymousMappingsWanted bool,
 ) (libpf.FrameMapping, bool, error) {
-	// Open the mapping's own file via OpenELFMapping (VDSO from memory plus
-	// /proc/<pid>/map_files for deleted-file safety); auxiliary opens such as
-	// .gnu_debuglink targets go through pr.OpenELF.
+	// Open the mapping's own file via OpenMappingFile, which can open deleted
+	// or replaced files (e.g. via /proc/<pid>/map_files) and VDSO from process
+	// memory. Auxiliary opens such as .gnu_debuglink targets go through the
+	// pr fs.FS.
 	elfRef := pfelf.NewReferenceWithOpenFunc(m.Path, pr, func() (*pfelf.File, error) {
-		return process.OpenELFMapping(pr, m)
+		f, err := pr.OpenMappingFile(m)
+		if err != nil {
+			return nil, fmt.Errorf("OpenMappingFile path=%q vaddr=%#x: %w",
+				m.Path, m.Vaddr, err)
+		}
+		return pfelf.NewFileFromFS(f)
 	})
 	defer elfRef.Close()
 
@@ -424,8 +434,13 @@ func (pm *ProcessManager) newFrameMapping(pr process.Process, m *process.RawMapp
 	fileID := host.FileIDFromLibpf(info.mappingFile.Value().FileID)
 	ei, err := pm.eim.AddOrIncRef(fileID, elfRef)
 	if err != nil {
-		log.Errorf("Failed to load executable info for PID %d file %v (fileID %s): %v",
-			pr.PID(), m.Path, fileID.StringNoQuotes(), err)
+		if !errors.Is(err, execinfomanager.ErrDeferredFileID) {
+			log.Errorf("Failed to load executable info for PID %d file %v (fileID %s): %v",
+				pr.PID(), m.Path, fileID.StringNoQuotes(), err)
+		}
+		// ErrDeferredFileID is expected while this fileID is in backoff. The
+		// original failure was already logged once when the fileID entered
+		// deferredFileIDs.
 		return libpf.FrameMapping{}, anonymousMappingsWanted, err
 	}
 
@@ -442,7 +457,7 @@ func (pm *ProcessManager) newFrameMapping(pr process.Process, m *process.RawMapp
 			anonymousMappingsWanted = updatedAnonymousMappingsWanted
 		}
 	}
-	pm.attachProbesForMapping(pr, m)
+	pm.attachProbesForMapping(pr, m, info.mappingFile.Value().FileID, elfRef)
 	pm.mu.Unlock()
 
 	return libpf.NewFrameMapping(libpf.FrameMappingData{
@@ -607,13 +622,20 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
 	}
 
 	pm.mu.Lock()
-	// Check if process meta needs an update
+	// execve preserves the tgid, so a re-exec of the same path is invisible
+	// here and leaves env vars and the process context unrefreshed. Detecting
+	// it needs a sched_process_exec tracepoint.
 	updateProcessMeta := exe != libpf.NullString && exe != info.meta.Executable
-	oldProcessContextInfo := info.meta.ProcessContextInfo
 
 	// Get existing info
+	internalEnvVars := info.meta.InternalEnvVariables
 	oldMappings := info.mappings
 	newProcess := len(info.mappings) == 0
+	// An exec replaces the image, so the previous context no longer applies.
+	oldProcessContext := info.processContext
+	if updateProcessMeta {
+		oldProcessContext = processcontext.Info{}
+	}
 	var numInterpreters int
 	collectAnonymousMappings := false
 	if intrp, ok := pm.interpreters[pid]; ok {
@@ -645,10 +667,13 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
 	capHint := max(32, min(len(oldMappings), 256))
 	mappings := make([]Mapping, 0, capHint)
 	mpAdd := make([]*Mapping, 0, capHint)
-	var processContextInfo processcontext.Info
 
 	pm.mappingStats.numProcAttempts.Add(1)
 	start := time.Now()
+
+	// Reading the payload is deferred until after GetProcessMeta so env vars
+	// are available for the merge. 0 means absent.
+	var contextMappingAddr uint64
 
 	// This callback processes each memory mapping, keeping only executable
 	// file-backed mappings and executable/prctl-named anonymous or DLL mappings
@@ -657,7 +682,7 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
 	// All other mappings are skipped.
 	numParseErrors, err := pr.IterateMappings(func(m process.RawMapping) bool {
 		if processcontext.IsContextMapping(m.IsExecutable(), m.Path) {
-			processContextInfo = readProcessContext(m.Vaddr, pr, oldProcessContextInfo)
+			contextMappingAddr = m.Vaddr
 			// The eBPF hook on prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME) will trigger a
 			// PID resynchronization when the process names its context mapping "OTEL_CTX".
 		}
@@ -791,7 +816,11 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
 	var meta process.Meta
 	if updateProcessMeta {
 		meta = pr.GetProcessMeta(pm.metaEnrichers)
+		internalEnvVars = meta.InternalEnvVariables
 	}
+
+	newProcessContextInfo := processcontext.Resolve(
+		contextMappingAddr, pid, pr.GetRemoteMemory(), oldProcessContext, internalEnvVars)
 
 	// Sort and publish the new mappings and meta.
 	slices.SortFunc(mappings, compareMapping)
@@ -803,7 +832,7 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
 		if updateProcessMeta {
 			info.meta = meta
 		}
-		info.meta.ProcessContextInfo = processContextInfo
+		info.processContext = newProcessContextInfo
 	}
 	interpreters := pm.interpreters[pid]
 	pm.mu.Unlock()
@@ -865,14 +894,33 @@ func (pm *ProcessManager) CleanupPIDs() {
 	}
 }
 
-// metaForPID returns the process metadata for given PID.
-func (pm *ProcessManager) metaForPID(pid libpf.PID) process.Meta {
+// metaForPID returns the process metadata and process-context resource
+// attributes for pid, read under one lock.
+func (pm *ProcessManager) metaForPID(pid libpf.PID) (process.Meta, attribute.Set) {
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
 	if procInfo, ok := pm.pidToProcessInfo[pid]; ok {
-		return procInfo.meta
+		return procInfo.meta, procInfo.processContext.ResourceAttrs
 	}
-	return process.Meta{}
+	return process.Meta{}, attribute.Set{}
+}
+
+// MetaForPID returns the process metadata and process-context resource
+// attributes for pid, read under one lock.
+func (pm *ProcessManager) MetaForPID(pid libpf.PID) (process.Meta, attribute.Set) {
+	return pm.metaForPID(pid)
+}
+
+// ThreadLabelDecoderForPID returns a decoder for pid's per-thread labels, or nil
+// when pid is untracked or publishes no schema. Safe to use after the lock
+// drops, see processcontext.Info.
+func (pm *ProcessManager) ThreadLabelDecoderForPID(pid libpf.PID) libpf.ThreadLabelDecoder {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	if procInfo, ok := pm.pidToProcessInfo[pid]; ok {
+		return procInfo.processContext.ThreadLabelDecoder()
+	}
+	return nil
 }
 
 // findMappingForTrace locates the mapping for a given host trace.
@@ -950,25 +998,4 @@ func (pm *ProcessManager) ProcessedUntil(traceCaptureKTime times.KTime) {
 		delete(pm.exitEvents, pid)
 		log.Debugf("PID %v exit latency %v ms", pid, (nowKTime-pidExitKTime)/1e6)
 	}
-}
-
-func readProcessContext(mappingAddr uint64, pr process.Process, oldProcessContextInfo processcontext.Info) processcontext.Info {
-	// Workaround to fix a CodeQL warning about potential for integer overflow when converting from uint64 to uintptr (libpf.Address)
-	addr := libpf.Address(mappingAddr & uint64(^libpf.Address(0)))
-	ctxInfo, err := processcontext.Read(addr, pr.GetRemoteMemory(), oldProcessContextInfo.PublishedAtNs, 0)
-	if err == nil {
-		return ctxInfo
-	}
-	if errors.Is(err, processcontext.ErrNoUpdate) {
-		return oldProcessContextInfo
-	}
-	if errors.Is(err, processcontext.ErrConcurrentUpdate) {
-		// If the context cannot be read because of a concurrent update, keep the resource and thread context since they are immutable,
-		// but discard the extra attributes as they may be stale.
-		oldProcessContextInfo.ClearAttributes()
-		return oldProcessContextInfo
-	}
-
-	log.Debugf("Failed to read ProcessContext for PID %d: %v", pr.PID(), err)
-	return processcontext.Info{}
 }

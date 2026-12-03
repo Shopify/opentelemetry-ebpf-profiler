@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	cebpf "github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
 
 	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 	"go.opentelemetry.io/ebpf-profiler/tracer"
@@ -32,7 +33,8 @@ type Config struct {
 }
 
 type probe struct {
-	spec *tracer.ProbeSpec
+	spec      *tracer.ProbeSpec
+	probeLink link.Link
 }
 
 // Validate implements confmap.Validator.
@@ -70,9 +72,15 @@ func parseProbeMode(s string) (tracer.ProbeMode, error) {
 }
 
 func (g *probe) Load(_ context.Context, reg tracer.ProbeRegistrar, probeCtx *tracer.ProbeContext) error {
-	originID, err := reg.Register(&samples.TypeMetadata{
-		SampleType: "events",
-		SampleUnit: "count",
+	if g.probeLink != nil {
+		return fmt.Errorf("kprobe already loaded")
+	}
+
+	originID, err := reg.Register(&tracer.OriginEntry{
+		Meta: &samples.TypeMetadata{
+			SampleTypes:  []samples.SampleType{{Type: "events", Unit: "count"}},
+			AppendValues: samples.AppendFirstContextValue,
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("registering probe origin: %w", err)
@@ -115,10 +123,15 @@ func (g *probe) Load(_ context.Context, reg tracer.ProbeRegistrar, probeCtx *tra
 		return fmt.Errorf("program %q not found after loading", progName)
 	}
 
-	lnk, err := tracer.AttachProbe(prog, g.spec)
-	if err != nil {
+	g.probeLink, err = tracer.AttachProbe(prog, g.spec)
+	return err
+}
+
+func (g *probe) Unload() error {
+	if g.probeLink != nil {
+		err := g.probeLink.Close()
+		g.probeLink = nil
 		return err
 	}
-	probeCtx.AddLink(lnk)
 	return nil
 }

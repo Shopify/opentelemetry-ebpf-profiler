@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"go.opentelemetry.io/ebpf-profiler/internal/log"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/libpf/xsync"
 	"go.opentelemetry.io/ebpf-profiler/reporter/internal/pdata"
@@ -16,7 +17,8 @@ import (
 
 // baseReporter encapsulates shared behavior between all the available reporters.
 type baseReporter struct {
-	cfg *Config
+	cfg            *Config
+	snapshotSource samples.SnapshotSource
 
 	// name is the ScopeProfile's name.
 	name string
@@ -56,7 +58,6 @@ func (b *baseReporter) ReportTraceEvent(trace *libpf.Trace, meta *samples.TraceE
 	}
 
 	key := samples.ResourceKey{
-		APMServiceName: meta.APMServiceName,
 		ContainerID:    meta.ContainerID,
 		PID:            int64(meta.PID),
 		ExecutablePath: meta.ExecutablePath,
@@ -74,6 +75,11 @@ func (b *baseReporter) ReportTraceEvent(trace *libpf.Trace, meta *samples.TraceE
 	}
 
 	rtp := (*eventsTree)[key]
+	// Compared by hash to skip the map write-back when nothing changed.
+	if meta.ResourceAttrs.Equivalent() != rtp.ResourceAttrs.Equivalent() {
+		rtp.ResourceAttrs = meta.ResourceAttrs
+		(*eventsTree)[key] = rtp
+	}
 	if _, exists := rtp.Events[meta.ProfileType]; !exists {
 		rtp.Events[meta.ProfileType] = make(samples.SampleToEvents)
 	}
@@ -88,16 +94,129 @@ func (b *baseReporter) ReportTraceEvent(trace *libpf.Trace, meta *samples.TraceE
 		ExtraMeta: extraMeta,
 	}
 	if events, exists := rtp.Events[meta.ProfileType][sampleKey]; exists {
+		values, err := appendEventValues(events.Values, meta)
+		if err != nil {
+			return err
+		}
 		events.Timestamps = append(events.Timestamps, uint64(meta.Timestamp))
-		events.Values = append(events.Values, meta.Value)
+		events.Values = values
 		return nil
 	}
 
+	values, err := appendEventValues(nil, meta)
+	if err != nil {
+		return err
+	}
 	rtp.Events[meta.ProfileType][sampleKey] = &samples.TraceEvents{
 		Frames:     trace.Frames,
 		Timestamps: []uint64{uint64(meta.Timestamp)},
-		Values:     []int64{meta.Value},
+		Values:     values,
 		Labels:     trace.CustomLabels,
 	}
 	return nil
+}
+
+// appendEventValues applies the event type's transform and verifies its fixed
+// output width before the values become index-aligned with a timestamp.
+func appendEventValues(dst []int64, meta *samples.TraceEventMeta) ([]int64, error) {
+	start := len(dst)
+	values := meta.ProfileType.AppendValues(dst, meta)
+	got := len(values) - start
+	want := len(meta.ProfileType.SampleTypes)
+	if got != want {
+		return dst, fmt.Errorf("profile value transform appended %d values, expected %d", got, want)
+	}
+	return values, nil
+}
+
+// SetSnapshotSource configures the source of probe-produced snapshots.
+func (b *baseReporter) SetSnapshotSource(source samples.SnapshotSource) {
+	b.snapshotSource = source
+}
+
+// mergeSnapshots folds probe-produced snapshot samples into tree so they are
+// transformed and exported by the same path as event-driven samples.
+//
+// Snapshot rows describe the state of a process at one instant rather than
+// individual events, so they carry no thread, CPU or per-event timestamp. Their
+// SampleKey holds the trace hash plus any ExtraMeta produced by
+// ExtraSampleAttrProd, and ts (the collection interval end) is used as the
+// single timestamp.
+func (b *baseReporter) mergeSnapshots(tree samples.TraceEventsTree, ts time.Time) {
+	if b.snapshotSource == nil {
+		return
+	}
+
+	timestamp := uint64(ts.UnixNano())
+	for _, sp := range b.snapshotSource.ProduceSnapshots() {
+		if sp.ProfileType == nil {
+			log.Warnf("Skipping snapshot profile with no profile type")
+			continue
+		}
+		for _, row := range sp.Samples {
+			events := b.snapshotEventsFor(tree, sp.ProfileType, row)
+			meta := &samples.TraceEventMeta{
+				Timestamp:      libpf.UnixTime64(timestamp),
+				ExecutablePath: row.ResourceKey.ExecutablePath,
+				ContainerID:    row.ResourceKey.ContainerID,
+				PID:            libpf.PID(row.ResourceKey.PID),
+				EnvVars:        row.EnvVars,
+				ExtraMeta:      row.ExtraMeta,
+				ResourceAttrs:  row.ResourceAttrs,
+				ProfileType:    sp.ProfileType,
+				ContextValues:  row.ContextValues,
+			}
+			var extraMeta any
+			if b.cfg.ExtraSampleAttrProd != nil {
+				extraMeta = b.cfg.ExtraSampleAttrProd.CollectExtraSampleMeta(
+					&libpf.Trace{Frames: row.Frames}, meta)
+			}
+			sampleKey := samples.SampleKey{
+				Hash:      row.TraceHash,
+				ExtraMeta: extraMeta,
+			}
+			if existing, ok := events[sampleKey]; ok {
+				values, err := appendEventValues(existing.Values, meta)
+				if err != nil {
+					log.Warnf("Skipping snapshot sample: %v", err)
+					continue
+				}
+				existing.Timestamps = append(existing.Timestamps, timestamp)
+				existing.Values = values
+				continue
+			}
+			values, err := appendEventValues(nil, meta)
+			if err != nil {
+				log.Warnf("Skipping snapshot sample: %v", err)
+				continue
+			}
+			events[sampleKey] = &samples.TraceEvents{
+				Frames:     row.Frames,
+				Timestamps: []uint64{timestamp},
+				Values:     values,
+			}
+		}
+	}
+}
+
+// snapshotEventsFor returns the SampleToEvents map for row's resource and
+// profile type, creating the entries if this is the first sample for them.
+// Event-driven resource metadata collected earlier in the interval takes
+// precedence; snapshot metadata initializes resources that have no events.
+func (b *baseReporter) snapshotEventsFor(tree samples.TraceEventsTree,
+	profileType *samples.TypeMetadata, row samples.SnapshotSample,
+) samples.SampleToEvents {
+	rtp, ok := tree[row.ResourceKey]
+	if !ok {
+		rtp = samples.ResourceToProfiles{
+			EnvVars:       row.EnvVars,
+			ResourceAttrs: row.ResourceAttrs,
+			Events:        make(map[*samples.TypeMetadata]samples.SampleToEvents),
+		}
+	}
+	if _, ok := rtp.Events[profileType]; !ok {
+		rtp.Events[profileType] = make(samples.SampleToEvents)
+	}
+	tree[row.ResourceKey] = rtp
+	return rtp.Events[profileType]
 }

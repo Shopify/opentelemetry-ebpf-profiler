@@ -5,15 +5,18 @@ package tracer // import "go.opentelemetry.io/ebpf-profiler/tracer"
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	cebpf "github.com/cilium/ebpf"
-	"github.com/cilium/ebpf/link"
+	"go.opentelemetry.io/otel/attribute"
 
-	pm "go.opentelemetry.io/ebpf-profiler/processmanager"
-
+	"go.opentelemetry.io/ebpf-profiler/kallsyms"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
+	"go.opentelemetry.io/ebpf-profiler/process"
+	pm "go.opentelemetry.io/ebpf-profiler/processmanager"
 	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
+	"go.opentelemetry.io/ebpf-profiler/rlimit"
 	"go.opentelemetry.io/ebpf-profiler/support"
 )
 
@@ -22,9 +25,12 @@ import (
 type ProbeContext struct {
 	maps             map[string]*cebpf.Map
 	sysVars          SysConfigVars
-	links            []link.Link
-	registerAttacher func(pm.ProbeAttacher)
+	registerAttacher func(pm.ProbeAttacher) error
+	processMeta      func(libpf.PID) (process.Meta, attribute.Set)
+	KernelSymbolizer *kallsyms.Symbolizer
 	reg              ProbeRegistrar
+	// maxConcurrentProgLoads caps how many eBPF programs are verified at once.
+	maxConcurrentProgLoads int
 }
 
 // CollectionSpecWith returns a filtered CollectionSpec built from the tracer's embedded
@@ -110,7 +116,9 @@ type sysVar struct {
 // both the include list in CollectionSpecWith and the apply pass in applySystemVars.
 func (c *ProbeContext) sysVarSetters() []sysVar {
 	sv := c.sysVars
-	return []sysVar{
+	vars := []sysVar{
+		{"with_debug_output", sv.with_debug_output},
+		{"filter_min_process_age_ns", sv.filter_min_process_age_ns},
 		{"inverse_pac_mask", sv.inverse_pac_mask},
 		{"tpbase_offset", sv.tpbase_offset},
 		{"task_stack_offset", sv.task_stack_offset},
@@ -119,8 +127,9 @@ func (c *ProbeContext) sysVarSetters() []sysVar {
 		{"vma_vm_file_offset", sv.vma_vm_file_offset},
 		{"vma_vm_flags_offset", sv.vma_vm_flags_offset},
 		{"task_group_leader_offset", sv.task_group_leader_offset},
-		{"task_start_time_offset", sv.task_start_time_offset},
+		{"task_start_boottime_offset", sv.task_start_boottime_offset},
 	}
+	return append(vars, sv.pidNamespaceVars()...)
 }
 
 // applySystemVars writes the system configuration values determined at tracer startup into
@@ -211,7 +220,7 @@ func (c *ProbeContext) LoadProbeUnwinders(
 	}
 	kprobeProgs := c.maps["kprobe_progs"]
 	if kprobeProgs == nil {
-		return fmt.Errorf("kprobe_progs map not available; ensure the kprobe unwinder chain was loaded at startup")
+		return fmt.Errorf("kprobe_progs map not available")
 	}
 	perfProgs := c.maps["perf_progs"]
 	if perfProgs == nil {
@@ -226,7 +235,8 @@ func (c *ProbeContext) LoadProbeUnwinders(
 		return fmt.Errorf("per_cpu_records_kp map not available")
 	}
 	return loadProbeUnwinders(coll, ebpfProgs, kprobeProgs, progs,
-		bpfVerifierLogLevel, perfProgs.FD(), perCPURecords.FD(), perCPURecordsKp)
+		bpfVerifierLogLevel, c.maxConcurrentProgLoads, perfProgs.FD(), perCPURecords.FD(),
+		perCPURecordsKp)
 }
 
 // CollectTrampolineRef describes what an external probe's eBPF entry program needs
@@ -236,22 +246,55 @@ type CollectTrampolineRef struct {
 	// which the external entry program writes its payload (slot 0) before tail-calling.
 	CtxMap *cebpf.Map
 
-	// TailCallDestinationID is the kernel program ID of the loaded trampoline.
-	// Use it to populate a BPF_MAP_TYPE_PROG_ARRAY entry so the external entry program
-	// can bpf_tail_call into it.
-	TailCallDestinationID uint32
+	// Retaining the trampoline program prevents the program fd from
+	// being closed by the garbage collector.
+	trampoline *cebpf.Program
 }
+
+// Close releases the trampoline program and its context map.
+func (r *CollectTrampolineRef) Close() error {
+	return errors.Join(r.trampoline.Close(), r.CtxMap.Close())
+}
+
+// InsertInto writes the trampoline program into progArray at key. The eBPF program
+// of the external probe must tail-call into progArray at key to trigger stack
+// trace collection.
+func (r *CollectTrampolineRef) InsertInto(progArray *cebpf.Map, key uint32) error {
+	return progArray.Put(key, r.trampoline)
+}
+
+// ProbeKind specifies the eBPF program type used to trigger the stack collection.
+type ProbeKind uint8
+
+const (
+	probeUnspec ProbeKind = iota
+	ProbeKProbe
+	ProbePerfEvent
+)
 
 // RegisterCollectTrampoline prepares and loads the eBPF programs and maps
 // needed for external probes trigger stack trace collection.
-func (c *ProbeContext) RegisterCollectTrampoline(meta *samples.TypeMetadata) (*CollectTrampolineRef, error) {
+//
+// The caller owns the returned CollectTrampolineRef and must call its Close
+// method once the external probe no longer uses the trampoline, e.g. after it
+// has been detached.
+func (c *ProbeContext) RegisterCollectTrampoline(meta *samples.TypeMetadata, kind ProbeKind) (*CollectTrampolineRef, error) {
 	const (
-		trampolineProgName = "kprobe__external"
-		ctxMapName         = "ext_probe_value"
-		originVarName      = "origin_id_probe"
+		ctxMapName    = "ext_probe_value"
+		originVarName = "origin_id_probe"
 	)
 
-	originID, err := c.reg.Register(meta)
+	var trampolineProgName string
+	switch kind {
+	case ProbeKProbe:
+		trampolineProgName = "kprobe__external"
+	case ProbePerfEvent:
+		trampolineProgName = "perf_event__external"
+	default:
+		return nil, fmt.Errorf("invalid probe kind: %d", kind)
+	}
+
+	originID, err := c.reg.Register(&OriginEntry{Meta: meta})
 	if err != nil {
 		return nil, fmt.Errorf("registering collect trampoline origin: %w", err)
 	}
@@ -282,32 +325,7 @@ func (c *ProbeContext) RegisterCollectTrampoline(meta *samples.TypeMetadata) (*C
 		return nil, fmt.Errorf("creating %s: %w", ctxMapName, err)
 	}
 
-	// Build a combined map pool: start with tracer-owned maps, then override
-	// ext_probe_value with this probe's dedicated per-probe instance.
-	// kprobe__external references both tracer-shared maps (kprobe_progs, etc.)
-	// and ext_probe_value; both must be rewritten before the program can load.
-	pool := make(map[string]*cebpf.Map, len(c.maps)+1)
-	for k, v := range c.maps {
-		if k == ".rodata.var" {
-			continue
-		}
-		pool[k] = v
-	}
-	pool[ctxMapName] = ctxMap
-
-	toRewrite := make(map[string]*cebpf.Map, len(pool))
-	for name, m := range pool {
-	rewriteOuter:
-		for _, progSpec := range coll.Programs {
-			for _, ins := range progSpec.Instructions {
-				if ins.Reference() == name {
-					toRewrite[name] = m
-					break rewriteOuter
-				}
-			}
-		}
-	}
-	if err := rewriteMaps(coll, toRewrite); err != nil {
+	if err := c.RewriteMaps(coll, map[string]*cebpf.Map{ctxMapName: ctxMap}); err != nil {
 		ctxMap.Close()
 		return nil, err
 	}
@@ -330,82 +348,106 @@ func (c *ProbeContext) RegisterCollectTrampoline(meta *samples.TypeMetadata) (*C
 		return nil, fmt.Errorf("program %q not found after loading", trampolineProgName)
 	}
 
-	info, err := prog.Info()
-	if err != nil {
-		ctxMap.Close()
-		return nil, fmt.Errorf("querying trampoline program info: %w", err)
-	}
-	progID, ok := info.ID()
-	if !ok {
-		ctxMap.Close()
-		return nil, fmt.Errorf("trampoline program ID not available")
-	}
-
 	return &CollectTrampolineRef{
-		CtxMap:                ctxMap,
-		TailCallDestinationID: uint32(progID),
+		CtxMap:     ctxMap,
+		trampoline: prog,
 	}, nil
 }
 
-// AddLink registers a global link to be stored and closed by the tracer on shutdown.
-// Use this for system-wide hooks, like kprobes, perf events and tracepoints.
-func (c *ProbeContext) AddLink(lnk link.Link) {
-	c.links = append(c.links, lnk)
+// RegisterPerfEventCollectTrampoline registers meta as a new sample origin and
+// loads the perf_event-typed collect trampoline (perf_event__direct). The
+// returned program is meant to be attached directly to perf events opened by
+// the caller (perf_event_open + PERF_EVENT_IOC_SET_BPF); each sample reports
+// the event's sample period as its context value, so the sum over a stack's
+// samples equals the number of events attributed to that stack.
+//
+// The caller owns the returned program and must close it from its Probe.Unload
+// implementation after detaching the perf events.
+func (c *ProbeContext) RegisterPerfEventCollectTrampoline(meta *samples.TypeMetadata) (*cebpf.Program, error) {
+	const (
+		trampolineProgName = "perf_event__direct"
+		originVarName      = "origin_id_probe"
+	)
+
+	originID, err := c.reg.Register(&OriginEntry{Meta: meta})
+	if err != nil {
+		return nil, fmt.Errorf("registering perf event collect trampoline origin: %w", err)
+	}
+	coll, err := c.CollectionSpecWith(nil, []string{trampolineProgName}, []string{originVarName})
+	if err != nil {
+		return nil, err
+	}
+	v, ok := coll.Variables[originVarName]
+	if !ok {
+		return nil, fmt.Errorf("variable %q missing after CollectionSpecWith", originVarName)
+	}
+	if err := v.Set(originID); err != nil {
+		return nil, fmt.Errorf("set %s: %w", originVarName, err)
+	}
+	progSpec := coll.Programs[trampolineProgName]
+	if progSpec.Type != cebpf.PerfEvent {
+		return nil, fmt.Errorf("program %q has type %s, want %s",
+			trampolineProgName, progSpec.Type, cebpf.PerfEvent)
+	}
+	if err := c.RewriteMaps(coll, nil); err != nil {
+		return nil, err
+	}
+	// Kernels before 5.11 account BPF map memory (.rodata.var) against RLIMIT_MEMLOCK.
+	restoreRlimit, err := rlimit.MaximizeMemlock()
+	if err != nil {
+		return nil, fmt.Errorf("failed to adjust rlimit: %w", err)
+	}
+	defer restoreRlimit()
+
+	ebpfProgs := make(map[string]*cebpf.Program)
+	// LoadProbeUnwinders skips rewriting perf_progs/per_cpu_records for PerfEvent
+	// programs, so perf_event__direct tail-calls into the tracer's own perf chain
+	// and shares its per-CPU record (serialized per CPU by bpf_prog_active).
+	if err := c.LoadProbeUnwinders(coll, ebpfProgs, []ProgLoaderHelper{
+		{
+			Name:             trampolineProgName,
+			NoTailCallTarget: true,
+			Enable:           true,
+		},
+	}, 0); err != nil {
+		return nil, err
+	}
+	prog, ok := ebpfProgs[trampolineProgName]
+	if !ok {
+		return nil, fmt.Errorf("program %q not found after loading", trampolineProgName)
+	}
+	return prog, nil
 }
 
 // AddAttacher registers a per-process attacher with the process manager.
 // ProcessManager calls Match/Attach as new mappings appear and Detach on process exit.
-func (c *ProbeContext) AddAttacher(a pm.ProbeAttacher) {
-	c.registerAttacher(a)
+func (c *ProbeContext) AddAttacher(a pm.ProbeAttacher) error {
+	return c.registerAttacher(a)
 }
 
-// ProbeRegistrar lets a Probe register one or more origin IDs during Load.
-// Each call to Register allocates a unique ID backed by the supplied metadata;
-type ProbeRegistrar interface {
-	Register(meta *samples.TypeMetadata) (uint16, error)
+// ProcessMeta returns the cached process metadata and process-context resource
+// attributes for pid. Snapshot probes use this to populate SnapshotSample
+// resource metadata.
+func (c *ProbeContext) ProcessMeta(pid libpf.PID) (process.Meta, attribute.Set) {
+	if c.processMeta == nil {
+		return process.Meta{}, attribute.Set{}
+	}
+	return c.processMeta(pid)
 }
 
-// Probe defines the interface that allows custom stack unwinding trigger points.
-type Probe interface {
-	// Load configures the probe. It registers one or more origin IDs via reg,
-	// then registers its kernel attachment via probeCtx: call AddLink for a
-	// system-wide hook, or AddAttacher for per-process PID-filtered attachment.
-	Load(ctx context.Context, reg ProbeRegistrar, probeCtx *ProbeContext) error
-}
-
-// PreTraceHandler is an optional interface that Probe implementations may
-// satisfy to intercept traces before symbolization. This allows probes to
-// consume traces entirely (e.g. heap free events that need only update a
-// tracker and should never be symbolized or reported).
-//
-// The tracer checks whether a Probe satisfies PreTraceHandler after Enable
-// and registers it for the origins returned by PreOrigins(). The handler is
-// only invoked for traces whose origin matches one of the registered values.
-type PreTraceHandler interface {
-	// PreOrigins returns the set of origin IDs this handler wants to receive.
-	// The tracer dispatches only traces with a matching origin to this handler.
-	PreOrigins() []uint16
-
+// TraceHandlerHooks is a set of trace handler hooks that may be attached to a
+// freshly registered origin ID via ProbeRegistrar.Register. It
+// allows probes to intercept traces with a matching origin either before
+// symbolization (e.g. heap free events that need only update a tracker and
+// should never be symbolized or reported) or after symbolization and
+// reporting (e.g. feeding alloc events into a live-heap correlator).
+type TraceHandlerHooks interface {
 	// PreHandleTrace is called for each incoming trace (with matching origin)
 	// before symbolization.
 	//
 	// Return true to continue with normal symbolization and reporting, or
 	// false to consume the trace (it will not be symbolized or reported).
 	PreHandleTrace(trace *libpf.EbpfTrace) bool
-}
-
-// PostTraceHandler is an optional interface that Probe implementations may
-// satisfy to receive traces after symbolization and reporting. This allows
-// probes to perform post-processing on the symbolized trace (e.g. feeding
-// alloc events into a live-heap correlator).
-//
-// The tracer checks whether a Probe satisfies PostTraceHandler after Enable
-// and registers it for the origins returned by PostOrigins(). The handler is
-// only invoked for traces whose origin matches one of the registered values.
-type PostTraceHandler interface {
-	// PostOrigins returns the set of origin IDs this handler wants to receive.
-	// The tracer dispatches only traces with a matching origin to this handler.
-	PostOrigins() []uint16
 
 	// PostHandleTrace is called after symbolization and reporting for traces
 	// with a matching origin. Handlers that need the trace hash should call
@@ -413,64 +455,88 @@ type PostTraceHandler interface {
 	PostHandleTrace(trace *libpf.Trace)
 }
 
+// ProbeRegistrar lets a Probe register one or more origin IDs during Load.
+// Each call to Register allocates a unique ID backed by the supplied
+// OriginEntry. Trace handler hooks attached to the entry make the tracer
+// dispatch traces emitted with that origin to them.
+type ProbeRegistrar interface {
+	Register(entry *OriginEntry) (uint16, error)
+}
+
+// Probe defines the interface that allows custom stack unwinding trigger points.
+type Probe interface {
+	// Load configures the probe. It registers one or more origin IDs via reg,
+	// then establishes kernel attachments via probeCtx and/or by managing links
+	// directly. System-wide attachments (kprobes, tracepoints, perf events) should
+	// be managed by the probe itself. Per-process PID-filtered
+	// attachments can be registered via AddAttacher to hook into lifecycle management of
+	// ProcessManager.
+	Load(ctx context.Context, reg ProbeRegistrar, probeCtx *ProbeContext) error
+
+	// Unload closes all kernel links opened by the probe. Called on shutdown.
+	Unload() error
+}
+
 // Enable builds a ProbeContext from the tracer's current state and calls p.Load.
-// Links registered via AddLink are stored and closed on tracer shutdown. Attachers
-// registered via AddAttacher receive per-process lifecycle callbacks from the
-// ProcessManager.
+// Attachers registered via AddAttacher receive per-process lifecycle callbacks
+// from the ProcessManager.
 //
-// If the probe satisfies PreTraceHandler and/or PostTraceHandler, it is
-// registered to intercept traces before symbolization or receive them after
-// symbolization, respectively.
+// Trace handler hooks are attached to registered origin IDs via the
+// ProbeRegistrar; the tracer dispatches traces with a matching origin to them.
 //
-// Enable requires that the kprobe tail-call unwinder chain was loaded at tracer
-// startup, which happens when off-CPU profiling is enabled (OffCPUThreshold > 0).
-// Without the chain the probe attaches successfully but its tail calls into
-// kprobe_progs silently miss, producing no stack samples.
+// If p implements samples.SnapshotSource, its snapshots are included in the
+// tracer's ProduceSnapshots at each collection interval.
 //
 // Origin IDs registered inside p.Load are permanently consumed even if Load
 // subsequently fails; they cannot be reclaimed.
 // Enable returns an error if the tracer has already been closed.
 func (t *Tracer) Enable(ctx context.Context, p Probe) error {
+	if err := t.lifecycleCtx.Err(); err != nil {
+		return fmt.Errorf("tracer is closed: %w", err)
+	}
+
 	probeCtx := &ProbeContext{
 		maps:    t.ebpfMaps,
 		sysVars: t.sysConfigVars,
 		reg:     t.origins,
-		registerAttacher: func(a pm.ProbeAttacher) {
+		registerAttacher: func(a pm.ProbeAttacher) error {
+			// Per-process probes need resynchronization when executable mappings are added.
+			if err := t.ensureMmapEventMonitor(); err != nil {
+				return err
+			}
 			t.processManager.RegisterProbeAttacher(a)
+			return nil
 		},
+		processMeta:            t.processManager.MetaForPID,
+		KernelSymbolizer:       t.kernelSymbolizer,
+		maxConcurrentProgLoads: t.maxConcurrentProgLoads,
 	}
 
 	if err := p.Load(ctx, t.origins, probeCtx); err != nil {
 		return fmt.Errorf("failed to load probe: %w", err)
 	}
 
-	if len(probeCtx.links) > 0 {
-		h := t.hooks.WLock()
-		if h.closed {
-			t.hooks.WUnlock(&h)
-			for _, lnk := range probeCtx.links {
-				lnk.Close()
-			}
-			return fmt.Errorf("tracer is already closed")
-		}
-		for i, lnk := range probeCtx.links {
-			key := hookPoint{group: "probe", name: fmt.Sprintf("%p/%d", p, i)}
-			h.m[key] = lnk
-		}
-		t.hooks.WUnlock(&h)
-	}
-
-	if pth, ok := p.(PreTraceHandler); ok {
-		for _, origin := range pth.PreOrigins() {
-			t.preTraceHandlers[origin] = append(t.preTraceHandlers[origin], pth)
-		}
-	}
-
-	if pth, ok := p.(PostTraceHandler); ok {
-		for _, origin := range pth.PostOrigins() {
-			t.postTraceHandlers[origin] = append(t.postTraceHandlers[origin], pth)
-		}
+	if ss, ok := p.(samples.SnapshotSource); ok {
+		sources := t.snapshotSources.WLock()
+		*sources = append(*sources, ss)
+		t.snapshotSources.WUnlock(&sources)
 	}
 
 	return nil
+}
+
+// ProduceSnapshots implements samples.SnapshotSource by combining the snapshots
+// of all enabled probes that implement it. Called by the reporter once per
+// collection interval.
+// The read lock is held while producers run, so a future source removal can't
+// race with an in-flight collection.
+func (t *Tracer) ProduceSnapshots() []samples.SnapshotProfile {
+	sources := t.snapshotSources.RLock()
+	defer t.snapshotSources.RUnlock(&sources)
+
+	var profiles []samples.SnapshotProfile
+	for _, ss := range *sources {
+		profiles = append(profiles, ss.ProduceSnapshots()...)
+	}
+	return profiles
 }

@@ -40,19 +40,20 @@ BPF_RODATA_VAR(u32, task_group_leader_offset, 0)
 // The offset of stack base within `task_struct`.
 BPF_RODATA_VAR(u32, task_stack_offset, 0)
 
-// task_start_time_offset is set during load time.
-// The offset of start_time within `task_struct`.
-BPF_RODATA_VAR(u32, task_start_time_offset, 0)
+// task_start_boottime_offset is set during load time.
+// The offset of start_boottime within `task_struct`. This is the process start
+// time on CLOCK_BOOTTIME, the same clock as bpf_ktime_get_boot_ns().
+BPF_RODATA_VAR(u32, task_start_boottime_offset, 0)
 
 // stack_ptregs_offset is set during load time.
 // The offset of struct pt_regs within the kernel entry stack.
 BPF_RODATA_VAR(u32, stack_ptregs_offset, 0)
 
-// If enabled, the profiler translates host-level PIDs/TGIDs into the
-// corresponding IDs within a specific PID namespace. This is essential
-// for sidecar deployments to report PIDs consistent with the container's
-// internal view (e.g., reporting PID 1 instead of the host PID).
-BPF_RODATA_VAR(bool, pid_ns_translation_enabled, false)
+// Mode of PID namespace translation:
+// - PID_NS_TRANSLATION_MODE_NONE (0): disabled, reporting host PIDs
+// - PID_NS_TRANSLATION_MODE_EXACT (1): translate tasks in active namespace
+// - PID_NS_TRANSLATION_MODE_RECURSIVE (2): translate active + descendant namespaces recursively
+BPF_RODATA_VAR(u8, pid_ns_translation_mode, PID_NS_TRANSLATION_MODE_NONE)
 
 // The inode number of the target PID namespace.
 // Obtained by calling stat() on /proc/self/ns/pid.
@@ -62,12 +63,21 @@ BPF_RODATA_VAR(u64, target_pid_ns_inode, 0)
 // Required by the bpf_get_ns_current_pid_tgid helper to uniquely
 // identify the namespace filesystem (nsfs) instance.
 BPF_RODATA_VAR(u64, target_pid_ns_dev, 0)
+
+// The nesting level of the target PID namespace in the namespace hierarchy
+// (0 for root, 1 for immediate child, etc.).
+BPF_RODATA_VAR(u32, target_pid_ns_level, 0)
+
+// Kernel BTF-derived layout used to translate tasks in descendant PID
+// namespaces into target_pid_ns_inode. bpf_get_ns_current_pid_tgid only
+// handles tasks whose active PID namespace exactly matches the target.
+BPF_RODATA_VAR(PIDNamespaceLayout, pid_namespace_layout, {})
 // origin_id_sampling is set during load time.
 BPF_RODATA_VAR(u16, origin_id_sampling, 0)
 
 // Macro to create a map named exe_id_to_X_stack_deltas that is a nested maps with a fileID for the
 // outer map and an array as inner map that holds up to 2^X stack delta entries for the given
-// fileID.
+// fileID. The inner array holds the page descriptors first, then the stack delta pairs.
 #define STACK_DELTA_BUCKET(X)                                                                      \
   struct exe_id_to_##X##_stack_deltas_t {                                                          \
     __uint(type, BPF_MAP_TYPE_HASH_OF_MAPS);                                                       \
@@ -79,7 +89,7 @@ BPF_RODATA_VAR(u16, origin_id_sampling, 0)
         __uint(type, BPF_MAP_TYPE_ARRAY);                                                          \
         __uint(max_entries, 1 << X);                                                               \
         __type(key, u32);                                                                          \
-        __type(value, StackDelta);                                                                 \
+        __type(value, StackDeltaPair);                                                             \
       });                                                                                          \
   } exe_id_to_##X##_stack_deltas SEC(".maps");
 
@@ -121,17 +131,19 @@ struct interpreter_offsets_t {
   __uint(max_entries, 32);
 } interpreter_offsets SEC(".maps");
 
-// Maps fileID and page to information of stack deltas associated with that page.
-struct stack_delta_page_to_info_t {
+// Maps fileID to the location of the stack delta data of the executable in the
+// nested stack delta maps.
+struct exe_id_to_stackdelta_meta_t {
   __uint(type, BPF_MAP_TYPE_HASH);
-  __type(key, StackDeltaPageKey);
-  __type(value, StackDeltaPageInfo);
-  __uint(max_entries, 40000);
-} stack_delta_page_to_info SEC(".maps");
+  __type(key, u64);
+  __type(value, StackDeltaMeta);
+  __uint(max_entries, 4096);
+} exe_id_to_stackdelta_meta SEC(".maps");
 
 #include "native_stack_trace.h"
 
 // unwind_native is the tail call destination for PROG_UNWIND_NATIVE.
+SEC("multi/unwind_native")
 static EBPF_INLINE int unwind_native(struct pt_regs *ctx)
 {
   PerCPURecord *record = get_per_cpu_record();
@@ -141,7 +153,7 @@ static EBPF_INLINE int unwind_native(struct pt_regs *ctx)
   Trace *trace = &record->trace;
   int unwinder;
   ErrorCode error;
-  for (int i = 0; i < NATIVE_FRAMES_PER_PROGRAM; i++) {
+  for (u64 i = 0; i < NATIVE_FRAMES_PER_PROGRAM; i++) {
     unwinder = PROG_UNWIND_STOP;
 
     // Unwind native code
@@ -150,7 +162,7 @@ static EBPF_INLINE int unwind_native(struct pt_regs *ctx)
 
     // Push frame first. The PC is valid because a text section mapping was found.
     DEBUG_PRINT(
-      "Pushing %llx %llx to position %u on stack",
+      "Pushing %lx %lx to position %u on stack",
       record->state.text_section_id,
       record->state.text_section_offset,
       trace->num_frames);
@@ -167,7 +179,7 @@ static EBPF_INLINE int unwind_native(struct pt_regs *ctx)
 
     // Unwind the native frame using stack deltas. Stop if no next frame.
     bool stop;
-    // This program can unwind Go frames, so no frame is delegated.
+    // This program implements every command, so no frame is delegated.
     error = unwind_one_frame(record, &stop, NULL);
     if (error || stop) {
       break;
@@ -184,17 +196,16 @@ static EBPF_INLINE int unwind_native(struct pt_regs *ctx)
   // Tail call needed for recursion, switching to interpreter unwinder, or reporting
   // trace due to end-of-trace or error. The unwinder program index is set accordingly.
   record->state.unwind_error = error;
-  tail_call(ctx, unwinder);
-  DEBUG_PRINT("bpf_tail call failed for %d in unwind_native", unwinder);
-  return -1;
+  return tail_call(ctx, record, unwinder);
 }
 
 SEC("perf_event/native_tracer_entry")
 int native_tracer_entry(struct bpf_perf_event_data *ctx)
 {
-  u32 pid = 0;
-  u32 tid = 0;
-  if (!get_pid_tgid(&pid, &tid)) {
+  u32 pid          = 0;
+  u32 tid          = 0;
+  u64 group_leader = 0;
+  if (!get_pid_tgid_leader(&pid, &tid, &group_leader)) {
     return 0;
   }
 
@@ -202,8 +213,8 @@ int native_tracer_entry(struct bpf_perf_event_data *ctx)
     return 0;
   }
 
-  u64 ts = bpf_ktime_get_ns();
+  u64 ts = bpf_ktime_get_boot_ns();
 
-  return collect_trace((struct pt_regs *)&ctx->regs, origin_id_sampling, pid, tid, ts, 0);
+  return collect_trace(
+    (struct pt_regs *)&ctx->regs, origin_id_sampling, pid, tid, group_leader, ts);
 }
-MULTI_USE_FUNC(unwind_native)

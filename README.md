@@ -31,10 +31,12 @@ eBPF.
 
 ## Supported Linux kernel version
 
+The current minimum requirement is Linux kernel version 5.10 or greater.
+
 The minimum required Linux kernel version has increased with certain commits. Specifically:
 
-- Commit [8047150e](https://github.com/open-telemetry/opentelemetry-ebpf-profiler/commit/8047150e3f325f852874591356c69d0487b67d7c) was the last to support kernel version 5.4. Subsequent changes may require a minimal Linux kernel version of 5.10 or greater.
-- Commit [7ddc23ea](https://github.com/open-telemetry/opentelemetry-ebpf-profiler/commit/7ddc23ea135a2e00fffc17850ab90534e9b63108) was the last to support kernel version 4.19. Subsequent changes may require a minimal Linux kernel version of at least 5.4.
+- Commit [8047150e](https://github.com/open-telemetry/opentelemetry-ebpf-profiler/commit/8047150e3f325f852874591356c69d0487b67d7c) was the last to support kernel version 5.4. Subsequent changes may require version 5.10 or greater.
+- Commit [7ddc23ea](https://github.com/open-telemetry/opentelemetry-ebpf-profiler/commit/7ddc23ea135a2e00fffc17850ab90534e9b63108) was the last to support kernel version 4.19. Subsequent changes may require version 5.4 or greater.
 
 ### Updating the supported Linux kernel version
 
@@ -44,43 +46,35 @@ It should be noted that certain distributions incorporate eBPF features from new
 
 ## Building
 
-We have integrated the profiler into the [OTel Collector](https://opentelemetry.io/docs/collector/) as a receiver,
-and this is the [supported configuration](https://github.com/open-telemetry/opentelemetry-collector-releases/tree/main/distributions/otelcol-ebpf-profiler) going forward.
+The profiler is integrated into the [OTel Collector](https://opentelemetry.io/docs/collector/) as a receiver.
+The [supported distribution](https://github.com/open-telemetry/opentelemetry-collector-releases/tree/main/distributions/otelcol-ebpf-profiler) is the recommended way to deploy it.
 
-To aid with development, testing and debugging, we also offer a standalone profiling agent binary named `ebpf-profiler`,
-and a local build of an OTel Collector profiling receiver binary (`otelcol-ebpf-profiler`). These binaries are not
-supported in any way, can be dropped in the future and should not be deployed in production.
+For development, testing and debugging, a local `otelcol-ebpf-profiler` binary can be built from this repository. This binary is not supported for production use.
 
 ### Platform Requirements
-The agent can be built with the provided make targets. Docker is required for containerized builds, and both amd64 and arm64 architectures are supported.
+The profiler can be built with the provided make targets. Docker is required for containerized builds, and both amd64 and arm64 architectures are supported.
 
- For **Linux**, the following steps apply:
- 1. Build the agent for your current machine's architecture:
-     ```sh
-     make agent
-     ```
- 2. To cross-compile for a different architecture (e.g. arm64):
-     ```sh
-     make agent TARGET_ARCH=arm64
-     ```
-The resulting binary will be named `ebpf-profiler` in the current directory.
+For **Linux**, the following steps apply:
+1. Build for your current machine's architecture:
+    ```sh
+    make agent
+    ```
+2. To cross-compile for a different architecture (e.g. arm64):
+    ```sh
+    make agent TARGET_ARCH=arm64
+    ```
+
+The resulting binary will be named `otelcol-ebpf-profiler` in the current directory.
 
 ### Other OSes
-Since the profiler is Linux-only, macOS and Windows users need to set up a Linux VM to build and run the agent. Ensure the appropriate architecture is specified if using cross-compilation. Use the same make targets as above after the Linux environment is configured in the VM.
+Since the profiler is Linux-only, macOS and Windows users need to set up a Linux VM to build and run it. Use the same make targets above after the Linux environment is configured in the VM.
 
-### Alternative Build (Without Docker)
-You can build the agent without Docker by directly installing the dependencies listed in the Dockerfile. Once dependencies are set up, simply run:
+### Building without Docker
+You can build without Docker by directly installing the dependencies listed in the Dockerfile. Once dependencies are set up, run:
 ```sh
 make
 ```
-This will build the profiler natively on your machine.
-
-### Building `otelcol-ebpf-profiler` locally (Without Docker)
-You can build the local `otelcol-ebpf-profiler` binary by running:
-```sh
-make otelcol-ebpf-profiler
-```
-or to cross-compile for a different architecture (e.g. arm64):
+or to build for a specific architecture (e.g. arm64):
 ```sh
 make otelcol-ebpf-profiler TARGET_ARCH=arm64
 ```
@@ -89,13 +83,6 @@ See [local.example.yaml](https://github.com/open-telemetry/opentelemetry-ebpf-pr
 
 ## Running
 
-You can start the agent with the following command:
-
-```sh
-sudo ./ebpf-profiler -collection-agent=127.0.0.1:11000 -disable-tls
-```
-
-To start the OTel Collector profiling receiver, run:
 ```sh
 sudo ./otelcol-ebpf-profiler --feature-gates=+service.profilesSupport --config cmd/otelcol-ebpf-profiler/local.example.yaml
 ```
@@ -116,9 +103,13 @@ backends have yet to emerge. The following open source projects can be used as b
   reimplements the backend (collection, data storage, symbolization and UI)
   portion of the eBPF profiler. Note that devfiler is not a real production
   backend and should not be used as such. It is solely aimed at testing,
-  experimentation and development.
+  experimentation and development, and it is no longer actively maintained.
 - [Pyroscope](https://github.com/grafana/pyroscope) — an open source continuous
   profiling database that natively supports ingesting OTel profiling data.
+- [eprofiler-tui](https://github.com/rogercoll/eprofiler-tui) — a terminal UI
+  that receives OTel profiles and renders them as flame graphs.
+- [firepit](https://github.com/florianl/firepit) — a lightweight OTel profiles
+  receiver with non-persistent storage and multiple visualizations.
 
 ## Contributing
 
@@ -152,16 +143,18 @@ For more information about the maintainer role, see the
 
 ### Approvers
 
-- [Roger Coll](https://github.com/rogercoll), Elastic
-- [Florian Lehner](https://github.com/florianl), Elastic
-- [Damien Mathieu](https://github.com/dmathieu), Elastic
+- [Roger Coll](https://github.com/rogercoll), Grafana Labs
+- [Florian Lehner](https://github.com/florianl), Datadog
+- [Martin Levesque](https://github.com/wehzzz), Datadog
 - [Tim Rühsen](https://github.com/rockdaboot)
+- [Nicolas Savoire](https://github.com/nsavoire), Datadog
 
 For more information about the approver role, see the
 [community repository](https://github.com/open-telemetry/community/blob/main/guides/contributor/membership.md#approver).
 
 ### Emeritus
 
+- [Damien Mathieu](https://github.com/dmathieu), Approver
 - [Dmitry Filimonov](https://github.com/petethepig), Maintainer
 - [Joel Höner](https://github.com/athre0z), Approver
 

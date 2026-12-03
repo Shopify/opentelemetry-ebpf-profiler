@@ -9,11 +9,12 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pprofile"
 	"go.opentelemetry.io/collector/pdata/pprofile/pprofileotlp"
-	v1profiles "go.opentelemetry.io/proto/otlp/profiles/v1development"
+	v1profiles "go.opentelemetry.io/proto/slim/otlp/profiles/v1development"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/open-telemetry/sig-profiling/profcheck"
 
+	"go.opentelemetry.io/otel/attribute"
 	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
 
 	"go.opentelemetry.io/ebpf-profiler/libpf"
@@ -32,15 +33,34 @@ var (
 
 var (
 	profileTypeSampling = &samples.TypeMetadata{
-		PeriodType: "cpu",
-		PeriodUnit: "nanoseconds",
-		SampleType: "samples",
-		SampleUnit: "count",
+		SampleTypes: []samples.SampleType{{
+			Type: "samples",
+			Unit: "count",
+			Period: &samples.Period{
+				Type:  "cpu",
+				Unit:  "nanoseconds",
+				Value: 1e9 / 100,
+			},
+		}},
 	}
 	profileTypeOffCPU = &samples.TypeMetadata{
-		SampleType:   "off_cpu",
-		SampleUnit:   "nanoseconds",
+		SampleTypes:  []samples.SampleType{{Type: "off_cpu", Unit: "nanoseconds"}},
 		ReportValues: true,
+	}
+	// profileTypeDerived exercises multiple profiles emitted from one flat,
+	// fixed-width value group per event.
+	profileTypeDerived = &samples.TypeMetadata{
+		SampleTypes: []samples.SampleType{
+			{Type: "primary_space", Unit: "bytes"},
+			{Type: "derived_count", Unit: "count"},
+		},
+		ReportValues: true,
+	}
+	// profileTypeDerivedNoReport is profileTypeDerived with reporting disabled,
+	// to verify neither emitted profile contains values.
+	profileTypeDerivedNoReport = &samples.TypeMetadata{
+		SampleTypes:  profileTypeDerived.SampleTypes,
+		ReportValues: false,
 	}
 )
 
@@ -212,7 +232,7 @@ func TestFunctionTableOrder(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			d, err := New(100, nil)
+			d, err := New(nil)
 			require.NoError(t, err)
 			tree := make(samples.TraceEventsTree)
 			if len(tt.events) > 0 {
@@ -325,7 +345,7 @@ func TestProfileDuration(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			d, err := New(100, nil)
+			d, err := New(nil)
 			require.NoError(t, err)
 
 			res, err := testGenerate(d, tt.tree, tt.name, "version")
@@ -347,7 +367,7 @@ func TestProfileDuration(t *testing.T) {
 }
 
 func TestGenerate_EmptyTree(t *testing.T) {
-	d, err := New(100, nil)
+	d, err := New(nil)
 	require.NoError(t, err)
 
 	tree := make(samples.TraceEventsTree)
@@ -373,7 +393,7 @@ func singleFrameTrace(ty libpf.FrameType, mapping libpf.FrameMapping,
 }
 
 func TestGenerate_SingleContainerSingleOrigin(t *testing.T) {
-	d, err := New(100, nil)
+	d, err := New(nil)
 	require.NoError(t, err)
 
 	funcName := "main"
@@ -388,7 +408,6 @@ func TestGenerate_SingleContainerSingleOrigin(t *testing.T) {
 	resourceKey := samples.ResourceKey{
 		ExecutablePath: filePath,
 		PID:            123,
-		APMServiceName: "svc",
 		ContainerID:    libpf.Intern("container1"),
 	}
 	events := map[*samples.TypeMetadata]samples.SampleToEvents{
@@ -437,7 +456,7 @@ func TestGenerate_SingleContainerSingleOrigin(t *testing.T) {
 }
 
 func TestGenerate_MultipleOriginsAndContainers(t *testing.T) {
-	d, err := New(100, nil)
+	d, err := New(nil)
 	require.NoError(t, err)
 
 	mapping := libpf.NewFrameMapping(libpf.FrameMappingData{
@@ -523,7 +542,7 @@ func TestGenerate_MultipleOriginsAndContainers(t *testing.T) {
 }
 
 func TestGenerate_StringAndFunctionTablePopulation(t *testing.T) {
-	d, err := New(100, nil)
+	d, err := New(nil)
 	require.NoError(t, err)
 
 	funcName := "myfunc"
@@ -590,7 +609,7 @@ func singleFrameNative(mappingFile libpf.FrameMappingFile, lineno libpf.AddressO
 }
 
 func TestGenerate_NativeFrame(t *testing.T) {
-	d, err := New(100, nil)
+	d, err := New(nil)
 	require.NoError(t, err)
 
 	filePath := libpf.Intern("/usr/lib/libexample.so")
@@ -611,8 +630,8 @@ func TestGenerate_NativeFrame(t *testing.T) {
 				Comm:   libpf.NewCommFromString("abc"),
 				TID:    42,
 				CPU:    73,
-				SpanID: libpf.APMSpanID{0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7},
-				TraceID: libpf.APMTraceID{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+				SpanID: libpf.SpanID{0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7},
+				TraceID: libpf.TraceID{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
 					0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27},
 			}: &samples.TraceEvents{
 				Frames: singleFrameNative(mappingFile, 0x1000, 0x1000, 0x2000, 0x100),
@@ -734,6 +753,123 @@ func TestGenerate_NativeFrame(t *testing.T) {
 	assert.True(t, foundCPU, "Sample should have CPU attribute set")
 }
 
+func TestGenerate_ErrorFrames(t *testing.T) {
+	cases := []struct {
+		frameType libpf.FrameType
+		address   libpf.AddressOrLineno
+		errorType string
+	}{
+		{libpf.DotnetFrame, 6002, ""},
+		{libpf.DotnetFrame.Error(), 6002, "6002"},
+		{libpf.UnknownFrame.Error(), 6001, "6001"},
+	}
+
+	var frames libpf.Frames
+	for _, tc := range cases {
+		frames.Append(&libpf.Frame{Type: tc.frameType, AddressOrLineno: tc.address})
+	}
+	tree := samples.TraceEventsTree{
+		samples.ResourceKey{}: {
+			Events: map[*samples.TypeMetadata]samples.SampleToEvents{
+				profileTypeSampling: {
+					{}: {Frames: frames, Timestamps: []uint64{uint64(testCollectionStart.UnixNano())}},
+				},
+			},
+		},
+	}
+	d, err := New(nil)
+	require.NoError(t, err)
+	profiles, err := testGenerate(d, tree, "agent", "v1")
+	require.NoError(t, err)
+
+	dic := profiles.Dictionary()
+	sample := profiles.ResourceProfiles().At(0).ScopeProfiles().At(0).Profiles().At(0).Samples().At(0)
+	locations := dic.StackTable().At(int(sample.StackIndex())).LocationIndices().AsRaw()
+	require.Len(t, locations, len(cases))
+	for i, tc := range cases {
+		loc := dic.LocationTable().At(int(locations[i]))
+		attrs := make(map[string]string)
+		for _, index := range loc.AttributeIndices().AsRaw() {
+			attr := dic.AttributeTable().At(int(index))
+			attrs[dic.StringTable().At(int(attr.KeyStrindex()))] = attr.Value().Str()
+		}
+		if tc.errorType == "" {
+			assert.NotContains(t, attrs, string(semconv.ErrorTypeKey), "frame %d", i)
+			assert.Equal(t, uint64(tc.address), loc.Address(), "frame %d", i)
+		} else {
+			assert.Equal(t, tc.errorType, attrs[string(semconv.ErrorTypeKey)], "frame %d", i)
+			assert.EqualValues(t, 0, loc.Address(), "frame %d", i)
+		}
+	}
+}
+
+// TestOmitThreadContextDropsThreadAttrs verifies that a profile type declaring
+// OmitThreadContext emits no thread name, thread ID, or CPU attributes. Interval
+// snapshots have no meaningful thread context, and zero-valued IDs would
+// misattribute the sample to thread 0 on CPU 0.
+func TestOmitThreadContextDropsThreadAttrs(t *testing.T) {
+	mapping := libpf.NewFrameMapping(libpf.FrameMappingData{
+		File: libpf.NewFrameMappingFile(libpf.FrameMappingFileData{
+			FileID: libpf.NewFileID(11, 12),
+		}),
+	})
+	frames := singleFrameTrace(libpf.NativeFrame, mapping, 0x1234, "", libpf.NullString, 0)
+
+	for _, tc := range []struct {
+		name        string
+		omit        bool
+		wantThreadA bool
+	}{
+		{name: "omitted", omit: true, wantThreadA: false},
+		{name: "reported", omit: false, wantThreadA: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, err := New(nil)
+			require.NoError(t, err)
+
+			profileType := &samples.TypeMetadata{
+				SampleTypes:       []samples.SampleType{{Type: "inuse_space", Unit: "bytes"}},
+				ReportValues:      true,
+				OmitThreadContext: tc.omit,
+			}
+			profiles, err := testGenerate(d, samples.TraceEventsTree{
+				{ExecutablePath: libpf.Intern("/bin/app")}: samples.ResourceToProfiles{
+					Events: map[*samples.TypeMetadata]samples.SampleToEvents{
+						profileType: {
+							{Comm: libpf.NewCommFromString("worker"), TID: 7, CPU: 3}: &samples.TraceEvents{
+								Frames:     frames,
+								Timestamps: []uint64{1},
+								Values:     []int64{4096},
+							},
+						},
+					},
+				},
+			}, "agent", "v1")
+			require.NoError(t, err)
+
+			dic := profiles.Dictionary()
+			sample := profiles.ResourceProfiles().At(0).ScopeProfiles().At(0).
+				Profiles().At(0).Samples().At(0)
+
+			var gotName, gotTID, gotCPU bool
+			for _, idx := range sample.AttributeIndices().AsRaw() {
+				attr := dic.AttributeTable().At(int(idx))
+				switch dic.StringTable().At(int(attr.KeyStrindex())) {
+				case string(semconv.ThreadNameKey):
+					gotName = true
+				case string(semconv.ThreadIDKey):
+					gotTID = true
+				case string(semconv.CPULogicalNumberKey):
+					gotCPU = true
+				}
+			}
+			assert.Equal(t, tc.wantThreadA, gotName, "thread.name presence")
+			assert.Equal(t, tc.wantThreadA, gotTID, "thread.id presence")
+			assert.Equal(t, tc.wantThreadA, gotCPU, "cpu.logical_number presence")
+		})
+	}
+}
+
 func TestStackTableOrder(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
@@ -786,7 +922,7 @@ func TestStackTableOrder(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			d, err := New(100, nil)
+			d, err := New(nil)
 			require.NoError(t, err)
 			tree := make(samples.TraceEventsTree)
 			tree[samples.ResourceKey{}] = samples.ResourceToProfiles{Events: tt.events}
@@ -808,7 +944,7 @@ func TestStackTableOrder(t *testing.T) {
 }
 
 func TestGenerate_Validate(t *testing.T) {
-	d, err := New(100, nil)
+	d, err := New(nil)
 	require.NoError(t, err)
 
 	funcName := "myfunc"
@@ -831,8 +967,8 @@ func TestGenerate_Validate(t *testing.T) {
 				Comm:   libpf.NewCommFromString("abc"),
 				TID:    42,
 				CPU:    73,
-				SpanID: libpf.APMSpanID{0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7},
-				TraceID: libpf.APMTraceID{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+				SpanID: libpf.SpanID{0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7},
+				TraceID: libpf.TraceID{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
 					0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27},
 			}: &samples.TraceEvents{
 				Frames: singleFrameTrace(libpf.PythonFrame, mapping, 0x30,
@@ -862,6 +998,378 @@ func TestGenerate_Validate(t *testing.T) {
 
 	err = (profcheck.ConformanceChecker{
 		CheckDictionaryDuplicates: true,
-		CheckSampleTimestampShape: true}).Check(&data)
+		CheckSampleTimestampShape: true,
+		CheckDictionaryOrphans:    true,
+	}).Check(&data)
 	require.NoError(t, err)
+}
+
+func singleEventTree(rk samples.ResourceKey, resourceAttrs attribute.Set) samples.TraceEventsTree {
+	filePath := libpf.Intern("/bin/svc")
+	mapping := libpf.NewFrameMapping(libpf.FrameMappingData{
+		File: libpf.NewFrameMappingFile(libpf.FrameMappingFileData{
+			FileID:   libpf.NewFileID(7, 8),
+			FileName: filePath,
+		}),
+	})
+	return samples.TraceEventsTree{
+		rk: samples.ResourceToProfiles{
+			ResourceAttrs: resourceAttrs,
+			Events: map[*samples.TypeMetadata]samples.SampleToEvents{
+				profileTypeSampling: {
+					{}: &samples.TraceEvents{
+						Frames:     singleFrameTrace(libpf.NativeFrame, mapping, 0x10, "f", filePath, 1),
+						Timestamps: []uint64{uint64(time.Unix(1010, 0).UnixNano())},
+					},
+				},
+			},
+		},
+	}
+}
+
+func TestGenerate_ProcessContextResource(t *testing.T) {
+	d, err := New(nil)
+	require.NoError(t, err)
+
+	resourceAttrs := attribute.NewSet(
+		attribute.String("service.namespace", "team-a"),
+		attribute.String("service.instance.id", "instance-42"),
+		attribute.String("deployment.environment", "prod"),
+		attribute.Int("not-a-string", 7),
+		semconv.ServiceName("proto-svc"),
+		attribute.StringSlice("service.tags", []string{"tag1", "tag2"}),
+		attribute.Slice("mixed.values", attribute.StringValue("s"), attribute.Int64Value(2)),
+		attribute.Map("service.metadata",
+			attribute.String("nested.key", "nested-value"),
+			attribute.Int("nested.count", 7)),
+		attribute.Bool("service.active", true),
+		attribute.Float64("service.weight", 3.14),
+		attribute.KeyValue{Key: "service.blob", Value: attribute.ByteSliceValue([]byte{1, 2, 3})},
+		attribute.BoolSlice("service.flags", []bool{true, false}),
+		attribute.Int64Slice("service.ports", []int64{80, 443}),
+		attribute.Float64Slice("service.weights", []float64{1.5, 2.5}),
+		attribute.Map("deep.map",
+			attribute.KeyValue{Key: "slice", Value: attribute.SliceValue(
+				attribute.StringValue("a"), attribute.Int64Value(1))},
+			attribute.KeyValue{Key: "map", Value: attribute.MapValue(
+				attribute.String("k", "v"))}),
+		attribute.Slice("deep.slice",
+			attribute.MapValue(attribute.String("k", "v")),
+			attribute.SliceValue(attribute.StringValue("inner"))),
+	)
+
+	tree := singleEventTree(samples.ResourceKey{
+		ExecutablePath: libpf.Intern("/bin/svc"),
+		PID:            42,
+	}, resourceAttrs)
+
+	profiles, err := testGenerate(d, tree, "agent", "v1")
+	require.NoError(t, err)
+	require.Equal(t, 1, profiles.ResourceProfiles().Len())
+	attrs := profiles.ResourceProfiles().At(0).Resource().Attributes()
+
+	expected := map[string]any{
+		"service.namespace":            "team-a",
+		"service.instance.id":          "instance-42",
+		"deployment.environment":       "prod",
+		"not-a-string":                 int64(7),
+		string(semconv.ServiceNameKey): "proto-svc",
+		"service.tags":                 []any{"tag1", "tag2"},
+		"mixed.values":                 []any{"s", int64(2)},
+		"service.metadata": map[string]any{
+			"nested.key":   "nested-value",
+			"nested.count": int64(7),
+		},
+		"service.active":  true,
+		"service.weight":  3.14,
+		"service.blob":    []byte{1, 2, 3},
+		"service.flags":   []any{true, false},
+		"service.ports":   []any{int64(80), int64(443)},
+		"service.weights": []any{1.5, 2.5},
+		"deep.map": map[string]any{
+			"slice": []any{"a", int64(1)},
+			"map":   map[string]any{"k": "v"},
+		},
+		"deep.slice": []any{
+			map[string]any{"k": "v"},
+			[]any{"inner"},
+		},
+		string(semconv.ProcessPIDKey):            int64(42),
+		string(semconv.ProcessExecutablePathKey): "/bin/svc",
+		string(semconv.ProcessExecutableNameKey): "svc",
+	}
+	assert.Equal(t, expected, attrs.AsRaw())
+}
+
+// EMPTY attribute values are valid OTLP and must reach the wire as empty
+// pcommon values, at every nesting level, rather than being dropped.
+func TestGenerate_ProcessContextResource_EmptyValues(t *testing.T) {
+	d, err := New(nil)
+	require.NoError(t, err)
+
+	tree := singleEventTree(samples.ResourceKey{
+		ExecutablePath: libpf.Intern("/bin/svc"),
+		PID:            42,
+	}, attribute.NewSet(
+		attribute.String("set", "v"),
+		attribute.KeyValue{Key: "empty"},
+		attribute.Slice("slice", attribute.StringValue("a"), attribute.Value{}),
+		attribute.Map("map", attribute.String("kept", "v"), attribute.KeyValue{Key: "gone"}),
+	))
+
+	profiles, err := testGenerate(d, tree, "agent", "v1")
+	require.NoError(t, err)
+	attrs := profiles.ResourceProfiles().At(0).Resource().Attributes()
+
+	expected := map[string]any{
+		"set":                                    "v",
+		"empty":                                  nil,
+		"slice":                                  []any{"a", nil},
+		"map":                                    map[string]any{"kept": "v", "gone": nil},
+		string(semconv.ProcessPIDKey):            int64(42),
+		string(semconv.ProcessExecutablePathKey): "/bin/svc",
+		string(semconv.ProcessExecutableNameKey): "svc",
+	}
+	assert.Equal(t, expected, attrs.AsRaw())
+}
+
+func TestGenerate_ProcessContextResource_NoAttrs(t *testing.T) {
+	d, err := New(nil)
+	require.NoError(t, err)
+
+	tree := singleEventTree(samples.ResourceKey{
+		ExecutablePath: libpf.Intern("/bin/svc"),
+		PID:            99,
+	}, attribute.Set{})
+
+	profiles, err := testGenerate(d, tree, "agent", "v1")
+	require.NoError(t, err)
+	require.Equal(t, 1, profiles.ResourceProfiles().Len())
+	attrs := profiles.ResourceProfiles().At(0).Resource().Attributes()
+
+	expected := map[string]any{
+		string(semconv.ProcessPIDKey):            int64(99),
+		string(semconv.ProcessExecutablePathKey): "/bin/svc",
+		string(semconv.ProcessExecutableNameKey): "svc",
+	}
+	assert.Equal(t, expected, attrs.AsRaw())
+}
+
+func TestDerivedTypeProducesPrimaryAndDerived(t *testing.T) {
+	d, err := New(nil)
+	require.NoError(t, err)
+
+	mapping := libpf.NewFrameMapping(libpf.FrameMappingData{
+		File: libpf.NewFrameMappingFile(libpf.FrameMappingFileData{
+			FileID:   libpf.NewFileID(11, 12),
+			FileName: libpf.Intern("/bin/heap-app"),
+		}),
+	})
+	frames := singleFrameTrace(libpf.NativeFrame, mapping, 0x1234, "", libpf.NullString, 0)
+
+	timestamps := []uint64{
+		uint64(time.Unix(1010, 0).UnixNano()),
+		uint64(time.Unix(1020, 0).UnixNano()),
+	}
+	tree := samples.TraceEventsTree{
+		{ExecutablePath: libpf.Intern("/bin/heap-app")}: samples.ResourceToProfiles{
+			Events: map[*samples.TypeMetadata]samples.SampleToEvents{
+				profileTypeDerived: {
+					{}: &samples.TraceEvents{
+						Frames:     frames,
+						Timestamps: timestamps,
+						Values:     []int64{128, 2, 256, 2},
+					},
+				},
+			},
+		},
+	}
+
+	profiles, err := testGenerate(d, tree, "agent", "v1")
+	require.NoError(t, err)
+	require.Equal(t, 1, profiles.ResourceProfiles().Len())
+	sp := profiles.ResourceProfiles().At(0).ScopeProfiles().At(0)
+	require.Equal(t, 2, sp.Profiles().Len())
+
+	profilesByType := make(map[string]pprofile.Profile)
+	strings := profiles.Dictionary().StringTable()
+	for i := 0; i < sp.Profiles().Len(); i++ {
+		prof := sp.Profiles().At(i)
+		sampleType := prof.SampleType()
+		profilesByType[strings.At(int(sampleType.TypeStrindex()))] = prof
+	}
+
+	primary, ok := profilesByType["primary_space"]
+	require.True(t, ok)
+	assert.Equal(t, "bytes", strings.At(int(primary.SampleType().UnitStrindex())))
+	require.Equal(t, 1, primary.Samples().Len())
+	assert.Equal(t, []int64{128, 256}, primary.Samples().At(0).Values().AsRaw())
+	assert.Equal(t, timestamps, primary.Samples().At(0).TimestampsUnixNano().AsRaw())
+
+	derivedCount, ok := profilesByType["derived_count"]
+	require.True(t, ok)
+	assert.Equal(t, "count", strings.At(int(derivedCount.SampleType().UnitStrindex())))
+	require.Equal(t, 1, derivedCount.Samples().Len())
+	assert.Equal(t, []int64{2, 2}, derivedCount.Samples().At(0).Values().AsRaw())
+	assert.Equal(t, timestamps, derivedCount.Samples().At(0).TimestampsUnixNano().AsRaw())
+}
+
+// TestDerivedTypeReportValuesFalse verifies that when ReportValues is false,
+// neither the primary nor the derived profile emits sample values (timestamps
+// are still kept).
+func TestDerivedTypeReportValuesFalse(t *testing.T) {
+	d, err := New(nil)
+	require.NoError(t, err)
+
+	mapping := libpf.NewFrameMapping(libpf.FrameMappingData{
+		File: libpf.NewFrameMappingFile(libpf.FrameMappingFileData{
+			FileID:   libpf.NewFileID(11, 12),
+			FileName: libpf.Intern("/bin/heap-app"),
+		}),
+	})
+	frames := singleFrameTrace(libpf.NativeFrame, mapping, 0x1234, "", libpf.NullString, 0)
+
+	timestamps := []uint64{
+		uint64(time.Unix(1010, 0).UnixNano()),
+		uint64(time.Unix(1020, 0).UnixNano()),
+	}
+	tree := samples.TraceEventsTree{
+		{ExecutablePath: libpf.Intern("/bin/heap-app")}: samples.ResourceToProfiles{
+			Events: map[*samples.TypeMetadata]samples.SampleToEvents{
+				profileTypeDerivedNoReport: {
+					{}: &samples.TraceEvents{
+						Frames:     frames,
+						Timestamps: timestamps,
+						Values:     []int64{128, 2, 256, 2},
+					},
+				},
+			},
+		},
+	}
+
+	profiles, err := testGenerate(d, tree, "agent", "v1")
+	require.NoError(t, err)
+	sp := profiles.ResourceProfiles().At(0).ScopeProfiles().At(0)
+	require.Equal(t, 2, sp.Profiles().Len())
+	for i := 0; i < sp.Profiles().Len(); i++ {
+		sample := sp.Profiles().At(i).Samples().At(0)
+		assert.Empty(t, sample.Values().AsRaw())
+		assert.Equal(t, timestamps, sample.TimestampsUnixNano().AsRaw())
+	}
+}
+
+// TestDerivedTypeCopiesPerSampleValues verifies that each emitted profile
+// selects its own column from the flat, event-major TraceEvents.Values array.
+func TestDerivedTypeCopiesPerSampleValues(t *testing.T) {
+	d, err := New(nil)
+	require.NoError(t, err)
+
+	mapping := libpf.NewFrameMapping(libpf.FrameMappingData{
+		File: libpf.NewFrameMappingFile(libpf.FrameMappingFileData{
+			FileID:   libpf.NewFileID(11, 12),
+			FileName: libpf.Intern("/bin/heap-app"),
+		}),
+	})
+	frames := singleFrameTrace(libpf.NativeFrame, mapping, 0x1234, "", libpf.NullString, 0)
+
+	timestamps := []uint64{
+		uint64(time.Unix(1010, 0).UnixNano()),
+		uint64(time.Unix(1020, 0).UnixNano()),
+		uint64(time.Unix(1030, 0).UnixNano()),
+	}
+	tree := samples.TraceEventsTree{
+		{ExecutablePath: libpf.Intern("/bin/heap-app")}: samples.ResourceToProfiles{
+			Events: map[*samples.TypeMetadata]samples.SampleToEvents{
+				profileTypeDerived: {
+					{}: &samples.TraceEvents{
+						Frames:     frames,
+						Timestamps: timestamps,
+						Values:     []int64{1000, 10, 64, 1, 500, 1},
+					},
+				},
+			},
+		},
+	}
+
+	profiles, err := testGenerate(d, tree, "agent", "v1")
+	require.NoError(t, err)
+
+	sp := profiles.ResourceProfiles().At(0).ScopeProfiles().At(0)
+	strings := profiles.Dictionary().StringTable()
+	var derivedCount pprofile.Profile
+	for i := 0; i < sp.Profiles().Len(); i++ {
+		prof := sp.Profiles().At(i)
+		if strings.At(int(prof.SampleType().TypeStrindex())) == "derived_count" {
+			derivedCount = prof
+		}
+	}
+	require.Equal(t, 1, derivedCount.Samples().Len())
+	assert.Equal(t, []int64{10, 1, 1}, derivedCount.Samples().At(0).Values().AsRaw())
+}
+
+// TestGeneratePeriod verifies that each profile carries its own sample type's
+// Period, including the profiles emitted from a multi-sample-type event, and
+// that sample types without a Period emit none.
+func TestGeneratePeriod(t *testing.T) {
+	d, err := New(nil)
+	require.NoError(t, err)
+
+	space := &samples.Period{Type: "space", Unit: "bytes", Value: 512 * 1024}
+	profileTypeSpace := &samples.TypeMetadata{
+		SampleTypes: []samples.SampleType{
+			{Type: "primary_space", Unit: "bytes", Period: space},
+			{Type: "derived_count", Unit: "count"},
+		},
+		ReportValues: true,
+	}
+
+	mapping := libpf.NewFrameMapping(libpf.FrameMappingData{
+		File: libpf.NewFrameMappingFile(libpf.FrameMappingFileData{
+			FileID:   libpf.NewFileID(13, 14),
+			FileName: libpf.Intern("/bin/foo"),
+		}),
+	})
+	frames := singleFrameTrace(libpf.NativeFrame, mapping, 0x1234, "", libpf.NullString, 0)
+	ts := []uint64{uint64(time.Unix(1010, 0).UnixNano())}
+	tree := samples.TraceEventsTree{
+		{ExecutablePath: libpf.Intern("/bin/foo")}: samples.ResourceToProfiles{
+			Events: map[*samples.TypeMetadata]samples.SampleToEvents{
+				profileTypeSampling: {{}: &samples.TraceEvents{Frames: frames, Timestamps: ts}},
+				profileTypeOffCPU: {{}: &samples.TraceEvents{
+					Frames: frames, Timestamps: ts, Values: []int64{10},
+				}},
+				profileTypeSpace: {{}: &samples.TraceEvents{
+					Frames: frames, Timestamps: ts, Values: []int64{128, 2},
+				}},
+			},
+		},
+	}
+
+	profiles, err := testGenerate(d, tree, "agent", "v1")
+	require.NoError(t, err)
+	sp := profiles.ResourceProfiles().At(0).ScopeProfiles().At(0)
+	require.Equal(t, 4, sp.Profiles().Len())
+
+	type period struct {
+		typ, unit string
+		value     int64
+	}
+	strings := profiles.Dictionary().StringTable()
+	got := make(map[string]period)
+	for i := 0; i < sp.Profiles().Len(); i++ {
+		prof := sp.Profiles().At(i)
+		pt := prof.PeriodType()
+		got[strings.At(int(prof.SampleType().TypeStrindex()))] = period{
+			typ:   strings.At(int(pt.TypeStrindex())),
+			unit:  strings.At(int(pt.UnitStrindex())),
+			value: prof.Period(),
+		}
+	}
+
+	assert.Equal(t, map[string]period{
+		"samples":       {"cpu", "nanoseconds", 1e9 / 100},
+		"off_cpu":       {},
+		"primary_space": {"space", "bytes", 512 * 1024},
+		"derived_count": {},
+	}, got)
 }

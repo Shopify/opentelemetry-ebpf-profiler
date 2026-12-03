@@ -5,8 +5,7 @@
 // a few updates. We only need a handful of those types anyway, so we just define
 // them ourselves and ditch the problem entirely.
 
-#ifndef OPTI_KERNEL_H
-#define OPTI_KERNEL_H
+#pragma once
 
 // Define kernel integer types.
 //
@@ -26,8 +25,8 @@ typedef signed short s16;
 typedef unsigned short u16;
 typedef signed int s32;
 typedef unsigned int u32;
-typedef signed long long s64;
-typedef unsigned long long u64;
+typedef signed long s64;
+typedef unsigned long u64;
 
 // Size types need to be declared with __SIZE_TYPE__ built-in to not clash with
 // CGo's built-in prolog.
@@ -56,13 +55,17 @@ typedef _Bool bool;
   #endif
 #endif
 
+// errno values
+// https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/errno-base.h
+#ifndef ENOENT
+  #define ENOENT 2 /* No such file or directory */
+#endif
+
 // Go defines `NULL` in `cgo-builtin-prolog`, so we have to check whether
 // it is already defined here (for when this is included in CGo).
 #ifndef NULL
   #define NULL ((void *)0)
 #endif
-
-typedef int pid_t;
 
 typedef u32 __be32;
 typedef u64 __be64;
@@ -76,7 +79,7 @@ struct vm_area_struct;
 #define VM_EXEC 0x00000004UL
 
 // Defined in arch/{x86,arm64}/include/asm/ptrace.h
-#if defined(__x86_64)
+#if defined(__x86_64__)
 struct pt_regs {
   unsigned long r15;
   unsigned long r14;
@@ -100,6 +103,7 @@ struct pt_regs {
   unsigned long sp;
   unsigned long ss;
 };
+typedef struct pt_regs bpf_user_pt_regs_t;
 #elif defined(__aarch64__)
 struct pt_regs {
   u64 regs[31];
@@ -110,13 +114,35 @@ struct pt_regs {
   s32 syscallno;
   u32 unused2;
 };
+struct user_pt_regs {
+  u64 regs[31];
+  u64 sp;
+  u64 pc;
+  u64 pstate;
+};
+typedef struct user_pt_regs bpf_user_pt_regs_t;
 #else
   #error "Unsupported architecture"
 #endif
 
+// Mirrors uapi/linux/bpf_perf_event.h.
 struct bpf_perf_event_data {
-  struct pt_regs regs;
+  bpf_user_pt_regs_t regs;
+  u64 sample_period;
+  u64 addr;
 };
+
+#if defined(__aarch64__)
+_Static_assert(sizeof(bpf_user_pt_regs_t) == 272, "bad arm64 bpf_user_pt_regs_t size");
+_Static_assert(
+  __builtin_offsetof(struct bpf_perf_event_data, sample_period) == 272,
+  "bad arm64 bpf_perf_event_data.sample_period offset");
+#else
+_Static_assert(sizeof(bpf_user_pt_regs_t) == 168, "bad x86_64 bpf_user_pt_regs_t size");
+_Static_assert(
+  __builtin_offsetof(struct bpf_perf_event_data, sample_period) == 168,
+  "bad x86_64 bpf_perf_event_data.sample_period offset");
+#endif
 
 // The following works with clang and gcc.
 // Checked with
@@ -427,5 +453,3 @@ enum {
 
 // defined in include/uapi/linux/perf_event.h
 #define PERF_MAX_STACK_DEPTH 127
-
-#endif // OPTI_KERNEL_H

@@ -10,9 +10,11 @@ package main
 import (
 	"flag"
 	"fmt"
+	"os"
 	"path/filepath"
 
 	"go.opentelemetry.io/ebpf-profiler/libpf"
+	"go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
 	"go.opentelemetry.io/ebpf-profiler/nativeunwind/elfunwindinfo"
 	sdtypes "go.opentelemetry.io/ebpf-profiler/nativeunwind/stackdeltatypes"
 	"go.opentelemetry.io/ebpf-profiler/support"
@@ -49,6 +51,7 @@ func getCommand(param int32) string {
 }
 
 func getOpcode(baseReg uint8, param int32, deref bool) string {
+	baseReg &^= 0xf0 // mask out RA register from high nybble
 	str := ""
 	switch baseReg {
 	case support.UnwindRegInvalid:
@@ -91,8 +94,8 @@ func dumpDelta(addr uint64, info sdtypes.UnwindInfo, first, merged bool) {
 	if first {
 		comment += " bb"
 	}
-	if info.Flags&support.UnwindFlagRegisterRA != 0 {
-		comment += " ra-reg"
+	if raReg := info.BaseReg >> 4; raReg != 0 {
+		comment += fmt.Sprintf(" ra-reg=0x%x", raReg)
 	}
 	if info.Flags&support.UnwindFlagLeafOnly != 0 {
 		comment += " leaf-only"
@@ -123,7 +126,7 @@ func analyzeFile(filename string, s *stats, dump bool) error {
 			filename, err)
 	}
 
-	intervals, err := elfunwindinfo.Extract(absPath)
+	intervals, err := elfunwindinfo.Extract(os.DirFS("/"), pfelf.FSPath(absPath))
 	if err != nil {
 		return fmt.Errorf("failed to extract stack deltas: %v", err)
 	}
