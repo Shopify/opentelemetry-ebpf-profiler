@@ -940,9 +940,10 @@ func (f *File) VisitTLSRelocations(visitor func(ElfReloc, string) bool) error {
 	}, RelTLSDESC)
 }
 
-// VisitRelocations visits all relocations whose type matches the relTypes
-// bitmask and provides the relocation, symbol name and matched RelocType to the
-// visitor. The visitor can return false to stop iteration.
+// VisitRelocations visits all dynamic relocations (from SHF_ALLOC SHT_RELA
+// sections) whose type matches the relTypes bitmask and provides the relocation,
+// symbol name and matched RelocType to the visitor. The visitor can return false
+// to stop iteration.
 func (f *File) VisitRelocations(visitor func(ElfReloc, string, RelocType) bool,
 	relTypes RelocType) error {
 	var classify func(ElfReloc) RelocType
@@ -961,8 +962,12 @@ func (f *File) VisitRelocations(visitor func(ElfReloc, string, RelocType) bool,
 
 	for i := range f.Sections {
 		section := &f.Sections[i]
-		// NOTE: SHT_REL is not relevant for the archs that we care about
-		if section.Type == elf.SHT_RELA {
+		// Only dynamic relocation sections (SHF_ALLOC, e.g. .rela.dyn, .rela.plt)
+		// carry runtime relocations with virtual-address offsets. Non-SHF_ALLOC
+		// SHT_RELA sections (e.g. .rela.text, .rela.debug_* from -Wl,--emit-relocs)
+		// are link-time static relocations referencing .symtab/.strtab.
+		// NOTE: SHT_REL is not relevant for the archs that we care about.
+		if section.Type == elf.SHT_RELA && section.Flags&elf.SHF_ALLOC != 0 {
 			cont, err := f.visitRelocationsForSection(visitor, classify, relTypes, section)
 			if err != nil {
 				return err
