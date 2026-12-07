@@ -57,6 +57,11 @@ const (
 	// has about 4MB .dynstr)
 	maxBytesLargeSection = 16 * 1024 * 1024
 
+	// maxSymbolNameLen bounds a single symbol name read on demand from a
+	// string table section so malformed tables without a NUL terminator
+	// cannot cause unbounded allocation.
+	maxSymbolNameLen = 64 * 1024
+
 	// notYetProcessed is an internal placeholder to mark not yet parsed data.
 	notYetProcessed = "\x01"
 )
@@ -837,9 +842,10 @@ func (f *File) VisitTLSRelocations(visitor func(ElfReloc, string) bool) error {
 	}, RelTLSDESC)
 }
 
-// VisitRelocations visits all relocations whose type matches the relTypes
-// bitmask and provides the relocation, symbol name and matched RelocType to the
-// visitor. The visitor can return false to stop iteration.
+// VisitRelocations visits all dynamic relocations (from SHF_ALLOC SHT_RELA
+// sections) whose type matches the relTypes bitmask and provides the relocation,
+// symbol name and matched RelocType to the visitor. The visitor can return false
+// to stop iteration.
 func (f *File) VisitRelocations(visitor func(ElfReloc, string, RelocType) bool,
 	relTypes RelocType) error {
 	var classify func(ElfReloc) RelocType
@@ -858,8 +864,12 @@ func (f *File) VisitRelocations(visitor func(ElfReloc, string, RelocType) bool,
 
 	for i := range f.Sections {
 		section := &f.Sections[i]
-		// NOTE: SHT_REL is not relevant for the archs that we care about
-		if section.Type == elf.SHT_RELA {
+		// Only dynamic relocation sections (SHF_ALLOC, e.g. .rela.dyn, .rela.plt)
+		// carry runtime relocations with virtual-address offsets. Non-SHF_ALLOC
+		// SHT_RELA sections (e.g. .rela.text, .rela.debug_* from -Wl,--emit-relocs)
+		// are link-time static relocations referencing .symtab/.strtab.
+		// NOTE: SHT_REL is not relevant for the archs that we care about.
+		if section.Type == elf.SHT_RELA && section.Flags&elf.SHF_ALLOC != 0 {
 			cont, err := f.visitRelocationsForSection(visitor, classify, relTypes, section)
 			if err != nil {
 				return err
@@ -871,6 +881,42 @@ func (f *File) VisitRelocations(visitor func(ElfReloc, string, RelocType) bool,
 	}
 
 	return nil
+}
+
+// readStringAt reads a NUL-terminated string starting at offset within sh.
+func (sh *Section) readStringAt(offset uint64) (string, error) {
+	if sh.Flags&elf.SHF_COMPRESSED != 0 {
+		return "", errors.New("compressed sections not supported")
+	}
+	if offset >= sh.FileSize {
+		return "", fmt.Errorf("string offset %d out of range (%d)", offset, sh.FileSize)
+	}
+
+	var stackBuf [256]byte
+	var out []byte
+	pos := offset
+	for len(out) < maxSymbolNameLen {
+		toRead := min(len(stackBuf), maxSymbolNameLen-len(out))
+		n, err := sh.ReadAt(stackBuf[:toRead], int64(pos))
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", fmt.Errorf("failed to read string table: %w", err)
+		}
+		if n > 0 {
+			if nul := bytes.IndexByte(stackBuf[:n], 0); nul >= 0 {
+				if len(out) == 0 {
+					return string(stackBuf[:nul]), nil
+				}
+				out = append(out, stackBuf[:nul]...)
+				return string(out), nil
+			}
+			out = append(out, stackBuf[:n]...)
+			pos += uint64(n)
+		}
+		if errors.Is(err, io.EOF) || n == 0 {
+			return "", errors.New("unterminated string in string table")
+		}
+	}
+	return "", fmt.Errorf("symbol name exceeds maximum length (%d bytes)", maxSymbolNameLen)
 }
 
 func (f *File) visitRelocationsForSection(visitor func(ElfReloc, string, RelocType) bool,
@@ -895,14 +941,6 @@ func (f *File) visitRelocationsForSection(visitor func(ElfReloc, string, RelocTy
 	}
 
 	strtabSection := &f.Sections[symtabSection.Link]
-	if strtabSection.Size > maxBytesLargeSection {
-		return false, fmt.Errorf("string table too big (%d bytes)", strtabSection.Size)
-	}
-
-	strtabData, err := strtabSection.Data(uint(strtabSection.Size))
-	if err != nil {
-		return false, fmt.Errorf("failed to read string table: %w", err)
-	}
 
 	rdr := pfbufio.NewReader(f.elfReader, int64(relaSection.Offset), int64(relaSection.Size))
 	defer rdr.Release()
@@ -927,9 +965,9 @@ func (f *File) visitRelocationsForSection(visitor func(ElfReloc, string, RelocTy
 			return false, fmt.Errorf("failed to read relocation symbol: %w", err)
 		}
 
-		symStr, ok := getString(strtabData, int(sym.Name))
-		if !ok {
-			return false, errors.New("failed to get relocation name string")
+		symStr, err := strtabSection.readStringAt(uint64(sym.Name))
+		if err != nil {
+			return false, fmt.Errorf("failed to get relocation name string: %w", err)
 		}
 
 		if !visitor(*rela, symStr, relType) {
