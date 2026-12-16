@@ -4,7 +4,10 @@ import (
 	"debug/elf"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/stretchr/testify/assert"
@@ -12,6 +15,7 @@ import (
 
 	"go.opentelemetry.io/ebpf-profiler/host"
 	"go.opentelemetry.io/ebpf-profiler/interpreter"
+	"go.opentelemetry.io/ebpf-profiler/interpreter/interpreterconfig"
 	"go.opentelemetry.io/ebpf-profiler/libc"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
@@ -67,6 +71,9 @@ func (td *testInterpreterData) Attach(ebpf interpreter.EbpfHandler, pid libpf.PI
 func (td *testInterpreterData) Unload(interpreter.EbpfHandler) {}
 
 type testEbpfHandler struct {
+	// loadedStackDeltas counts the executables whose stack deltas are in the eBPF maps.
+	loadedStackDeltas int
+
 	pidPageMappingInfoUpdates []struct {
 		pid    libpf.PID
 		prefix lpm.Prefix
@@ -76,6 +83,10 @@ type testEbpfHandler struct {
 }
 
 func (h *testEbpfHandler) UpdateInterpreterOffsets(uint16, host.FileID, []util.Range) error {
+	return nil
+}
+
+func (h *testEbpfHandler) DeleteInterpreterOffsets(host.FileID) error {
 	return nil
 }
 
@@ -104,20 +115,15 @@ func (h *testEbpfHandler) UpdateUnwindInfo(uint16, sdtypes.UnwindInfo) error {
 }
 
 func (h *testEbpfHandler) UpdateExeIDToStackDeltas(
-	host.FileID, []pmebpf.StackDeltaEBPF,
+	host.FileID, []pmebpf.StackDelta, []pmebpf.StackDeltaPageDesc, uint64,
 ) (uint16, error) {
-	return 0, nil
+	h.loadedStackDeltas++
+	// A zero map ID means no stack deltas were loaded, so the manager would never unload them.
+	return 1, nil
 }
 
 func (h *testEbpfHandler) DeleteExeIDToStackDeltas(host.FileID, uint16) error {
-	return nil
-}
-
-func (h *testEbpfHandler) UpdateStackDeltaPages(host.FileID, []uint16, uint16, uint64) error {
-	return nil
-}
-
-func (h *testEbpfHandler) DeleteStackDeltaPage(host.FileID, uint64) error {
+	h.loadedStackDeltas--
 	return nil
 }
 
@@ -188,7 +194,7 @@ func (tp *testProcess) GetRemoteMemory() remotememory.RemoteMemory {
 	return remotememory.RemoteMemory{}
 }
 
-func (tp *testProcess) OpenMappingFile(*process.RawMapping) (process.ReadAtCloser, error) {
+func (tp *testProcess) OpenMappingFile(*process.RawMapping) (fs.File, error) {
 	return nil, errors.New("not implemented")
 }
 
@@ -204,7 +210,7 @@ func (tp *testProcess) Close() error {
 	return nil
 }
 
-func (tp *testProcess) OpenELF(string) (*pfelf.File, error) {
+func (tp *testProcess) Open(string) (fs.File, error) {
 	return nil, errors.New("not implemented")
 }
 
@@ -454,10 +460,6 @@ func TestSynchronizeProcessSkipsDllMappingsWithoutAnonymousMappingInterest(t *te
 			pid: {
 				mappings: []Mapping{
 					{
-						Vaddr:  libpf.Address(interpreterMapping.Vaddr),
-						Length: interpreterMapping.Length,
-						Device: interpreterMapping.Device,
-						Inode:  interpreterMapping.Inode,
 						FrameMapping: libpf.NewFrameMapping(libpf.FrameMappingData{
 							File: libpf.NewFrameMappingFile(libpf.FrameMappingFileData{
 								FileID:   libpf.NewFileID(1, 0),
@@ -466,6 +468,8 @@ func TestSynchronizeProcessSkipsDllMappingsWithoutAnonymousMappingInterest(t *te
 							Start: 0,
 							End:   libpf.Address(interpreterMapping.Length),
 						}),
+						Vaddr:    libpf.Address(interpreterMapping.Vaddr),
+						identity: mappingIdentity(&interpreterMapping),
 					},
 				},
 			},
@@ -586,7 +590,8 @@ func TestSynchronizeProcessRunEnrichers(t *testing.T) {
 	// Process first seen: gather and enrich metadata.
 	pm.SynchronizeProcess(&testProcess{pid: pid, exe: libpf.Intern("foobar")})
 	require.Equal(1, enricherCalls)
-	require.Equal("foobar", pm.metaForPID(pid).ExtraMeta[key])
+	meta, _ := pm.metaForPID(pid)
+	require.Equal("foobar", meta.ExtraMeta[key])
 
 	// Unchanged executable: don't refetch metadata, don't enrich.
 	pm.SynchronizeProcess(&testProcess{pid: pid, exe: libpf.Intern("foobar")})
@@ -595,5 +600,126 @@ func TestSynchronizeProcessRunEnrichers(t *testing.T) {
 	// Executable changed: refetch metadata and enrich.
 	pm.SynchronizeProcess(&testProcess{pid: pid, exe: libpf.Intern("foobarbaz")})
 	require.Equal(2, enricherCalls)
-	require.Equal("foobarbaz", pm.metaForPID(pid).ExtraMeta[key])
+	meta, _ = pm.metaForPID(pid)
+	require.Equal("foobarbaz", meta.ExtraMeta[key])
+}
+
+type panickingProbeAttacher struct {
+	panicPID libpf.PID
+}
+
+func (p panickingProbeAttacher) Match(_ process.Process, _ *process.RawMapping) bool {
+	return true
+}
+
+func (p panickingProbeAttacher) Attach(pr process.Process, _ *process.RawMapping,
+	_ libpf.FileID, _ *pfelf.Reference,
+) error {
+	if pr.PID() == p.panicPID {
+		panic("simulated probe attacher panic")
+	}
+	return nil
+}
+
+func (p panickingProbeAttacher) Detach(libpf.PID) {}
+
+type panickingDetachInstance struct {
+	TestInstance
+}
+
+func (p *panickingDetachInstance) Detach(interpreter.EbpfHandler, libpf.PID) error {
+	panic("simulated interpreter detach panic")
+}
+
+// TestSynchronizeProcessReleasesLockOnPanic verifies that panics inside
+// locked sections of SynchronizeProcess (newFrameMapping probe/interpreter
+// attachment and processRemovedInterpreters detach) release pm.mu via defer
+// so that a recovered panic does not deadlock subsequent SynchronizeProcess
+// or CleanupPIDs calls.
+func TestSynchronizeProcessReleasesLockOnPanic(t *testing.T) {
+	t.Run("probe attacher panic in newFrameMapping", func(t *testing.T) {
+		elfPath, err := os.Executable()
+		require.NoError(t, err)
+
+		pm, err := New(Config{
+			InterpretersConfig:    interpreterconfig.NoInterpreters(),
+			MonitorInterval:       time.Hour,
+			ExecutableUnloadDelay: time.Hour,
+			EbpfHandler:           &testEbpfHandler{},
+			StackDeltaProvider:    oneBlockDeltaProvider{},
+			IncludeEnvVars:        libpf.Set[string]{},
+		})
+		require.NoError(t, err)
+		t.Cleanup(pm.Close)
+
+		const panicPID libpf.PID = 101
+		const nextPID libpf.PID = 202
+		pm.RegisterProbeAttacher(panickingProbeAttacher{panicPID: panicPID})
+
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			pm.SynchronizeProcess(&exitingProcess{
+				testProcess: testProcess{
+					pid: panicPID,
+					mappings: []process.RawMapping{{
+						Vaddr:  0x1000,
+						Length: 0x1000,
+						Flags:  elf.PF_R | elf.PF_X,
+						Device: 1,
+						Inode:  2,
+						Path:   elfPath,
+					}},
+				},
+				elfPath: elfPath,
+			})
+		}()
+		require.Equal(t, "simulated probe attacher panic", recovered)
+
+		done := make(chan struct{})
+		go func() {
+			pm.SynchronizeProcess(&testProcess{pid: nextPID, exe: libpf.Intern("/bin/ok")})
+			pm.CleanupPIDs()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("deadlocked waiting for SynchronizeProcess/CleanupPIDs after recovered panic")
+		}
+	})
+
+	t.Run("interpreter detach panic in processRemovedInterpreters", func(t *testing.T) {
+		const panicPID libpf.PID = 101
+		const nextPID libpf.PID = 202
+		oid := util.OnDiskFileIdentifier{DeviceID: 1, InodeNum: 2}
+		pm := &ProcessManager{
+			ebpf:                     &testEbpfHandler{},
+			interpreterTracerEnabled: true,
+			interpreters: map[libpf.PID]map[util.OnDiskFileIdentifier]interpreter.Instance{
+				panicPID: {oid: &panickingDetachInstance{}},
+			},
+			pidToProcessInfo: map[libpf.PID]*processInfo{panicPID: {}},
+			exitEvents:       make(map[libpf.PID]times.KTime),
+		}
+
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			pm.SynchronizeProcess(&testProcess{pid: panicPID})
+		}()
+		require.Equal(t, "simulated interpreter detach panic", recovered)
+
+		done := make(chan struct{})
+		go func() {
+			pm.SynchronizeProcess(&testProcess{pid: nextPID, exe: libpf.Intern("/bin/ok")})
+			pm.CleanupPIDs()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("deadlocked waiting for SynchronizeProcess/CleanupPIDs after recovered panic")
+		}
+	})
 }

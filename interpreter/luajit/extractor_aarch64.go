@@ -24,8 +24,7 @@ var _ extractor = &armExtractor{}
 
 // Return true if the code in b calls targetCall.
 func (a *armExtractor) callExists(b []byte, baseAddr, targetCall libpf.Address) (bool, error) {
-	it := arm.NewInterpreterWithCode(b)
-	it.CodeAddress = expression.Imm(uint64(baseAddr))
+	it := arm.NewInterpreterWithCodeAt(b, expression.Imm(uint64(baseAddr)))
 	_, err := it.LoopWithBreak(func(i arm64asm.Inst) bool {
 		if i.Op == arm64asm.BL {
 			if a0, ok := i.Args[0].(arm64asm.PCRel); ok {
@@ -145,9 +144,48 @@ func (a *armExtractor) findG2DispatchOffsetFromLjDispatchUpdate(b []byte) (libpf
 	return result, err
 }
 
+// findG2JitBaseFromExitHandler extracts jit_base's offset from G on arm64.
+//
+// On trace exit lj_vm_exit_handler clears G->jit_base with a store of the zero
+// register, e.g.:
+//
+//	str xzr, [x22, #0x1f0]   ; G->jit_base = NULL
+//
+// Unlike x86 (where jit_base is addressed relative to DISPATCH), arm64 holds G
+// itself in a register (x22), so the store's immediate offset IS jit_base's
+// offset from G (g2dispatch is unused here). This is the same instruction shape
+// as setgcrefnull(g->cur_L) in lua_close. We validate the candidate sits just
+// after cur_L (cur_L+8 without mem_L, cur_L+0x10 with tarantool's mem_L) to
+// disambiguate from cur_L itself / any other zeroed field.
+func (a *armExtractor) findG2JitBaseFromExitHandler(
+	b []byte, _, curLOffset libpf.Address) (libpf.Address, error) {
+	for ; len(b) >= 4; b = b[4:] {
+		i, err := arm64asm.Decode(b)
+		if err != nil {
+			// Hand-written VM asm may contain forms arm64asm can't decode;
+			// skip (instructions are fixed 4 bytes, so we stay aligned).
+			continue
+		}
+		if i.Op == arm64asm.STR {
+			mem, ok := i.Args[1].(arm64asm.MemImmediate)
+			if !ok || i.Args[0] != arm64asm.XZR {
+				continue
+			}
+			imm, ok := arm.DecodeImmediate(mem)
+			if !ok || imm <= 0 {
+				continue
+			}
+			disp := libpf.Address(imm)
+			if disp > curLOffset && disp <= curLOffset+0x18 {
+				return disp, nil
+			}
+		}
+	}
+	return 0, nil
+}
+
 func (a *armExtractor) findLjDispatchUpdateAddr(b []byte, addr libpf.Address) (libpf.Address, error) {
-	it := arm.NewInterpreterWithCode(b)
-	it.CodeAddress = expression.Imm(uint64(addr))
+	it := arm.NewInterpreterWithCodeAt(b, expression.Imm(uint64(addr)))
 
 	var result libpf.Address
 	_, err := it.LoopWithBreak(func(i arm64asm.Inst) bool {
@@ -227,8 +265,7 @@ func (a *armExtractor) find2ndArgTo2ndPushClosureCall(b []byte, baseAddr, target
 	var seenFirst bool
 	var retval libpf.Address
 
-	it := arm.NewInterpreterWithCode(b)
-	it.CodeAddress = expression.Imm(uint64(baseAddr))
+	it := arm.NewInterpreterWithCodeAt(b, expression.Imm(uint64(baseAddr)))
 	var err error
 
 	_, err2 := it.LoopWithBreak(func(i arm64asm.Inst) bool {
@@ -301,8 +338,7 @@ func (a *armExtractor) find2ndArgTo2ndPushClosureCall(b []byte, baseAddr, target
 // [0x64dc4] <+228>: adrp   x2, -1           --> x2 becomes 0x63000
 // [0x64dcc] <+236>: add    x2, x2, #0x310   --> x2 becomes 0x63310
 func (a *armExtractor) find3rdArgToLibPreregCall(b []byte, addr libpf.Address) (libpf.Address, error) {
-	it := arm.NewInterpreterWithCode(b)
-	it.CodeAddress = expression.Imm(uint64(addr))
+	it := arm.NewInterpreterWithCodeAt(b, expression.Imm(uint64(addr)))
 	var prevCall libpf.Address
 	var retval libpf.Address
 	_, err := it.LoopWithBreak(func(i arm64asm.Inst) bool {
@@ -348,8 +384,7 @@ func (a *armExtractor) find3rdArgToLibPreregCall(b []byte, addr libpf.Address) (
 // libluajit-5.1.so[0x63330] <+32>: ldr    x30, [sp], #0x10
 // libluajit-5.1.so[0x63334] <+36>: ret
 func (a *armExtractor) find4thArgToLibRegCall(b []byte, addr libpf.Address) (libpf.Address, error) {
-	it := arm.NewInterpreterWithCode(b)
-	it.CodeAddress = expression.Imm(uint64(addr))
+	it := arm.NewInterpreterWithCodeAt(b, expression.Imm(uint64(addr)))
 	var retval libpf.Address
 	_, err := it.LoopWithBreak(func(i arm64asm.Inst) bool {
 		if i.Op == arm64asm.BL {
@@ -367,8 +402,7 @@ func (a *armExtractor) find4thArgToLibRegCall(b []byte, addr libpf.Address) (lib
 }
 
 func (a *armExtractor) findFirstCall(b []byte, addr libpf.Address) (libpf.Address, error) {
-	it := arm.NewInterpreterWithCode(b)
-	it.CodeAddress = expression.Imm(uint64(addr))
+	it := arm.NewInterpreterWithCodeAt(b, expression.Imm(uint64(addr)))
 	var retval libpf.Address
 
 	_, err := it.LoopWithBreak(func(i arm64asm.Inst) bool {

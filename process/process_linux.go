@@ -43,7 +43,8 @@ func openInRoot(rootPath, filePath string) (*os.File, error) {
 		return nil, fmt.Errorf("%s: empty file", filePath)
 	}
 
-	f, err := os.Open(fmt.Sprintf("/proc/self/fd/%d", fd))
+	f, err := os.OpenFile(fmt.Sprintf("/proc/self/fd/%d", fd),
+		os.O_RDONLY|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("reopen %s: %w", filePath, err)
 	}

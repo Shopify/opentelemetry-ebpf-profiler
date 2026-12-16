@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -18,7 +19,6 @@ import (
 
 	"go.opentelemetry.io/ebpf-profiler/host"
 	"go.opentelemetry.io/ebpf-profiler/interpreter"
-	"go.opentelemetry.io/ebpf-profiler/interpreter/apmint"
 	"go.opentelemetry.io/ebpf-profiler/interpreter/dotnet"
 	"go.opentelemetry.io/ebpf-profiler/interpreter/interpreterconfig"
 	"go.opentelemetry.io/ebpf-profiler/kallsyms"
@@ -29,6 +29,7 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/nativeunwind"
 	"go.opentelemetry.io/ebpf-profiler/periodiccaller"
 	"go.opentelemetry.io/ebpf-profiler/process"
+	"go.opentelemetry.io/ebpf-profiler/process/processcontext"
 	pmebpf "go.opentelemetry.io/ebpf-profiler/processmanager/ebpfapi"
 	eim "go.opentelemetry.io/ebpf-profiler/processmanager/execinfomanager"
 	"go.opentelemetry.io/ebpf-profiler/reporter"
@@ -38,8 +39,9 @@ import (
 )
 
 const (
-	// Maximum size of the LRU cache holding the executables' ELF information.
-	elfInfoCacheSize = 16384
+	// ELFInfoCacheSize is the maximum size of the LRU cache holding the executables'
+	// ELF information. It is exported so other packages (e.g. usdt) can share it.
+	ELFInfoCacheSize = 16384
 
 	// TTL of entries in the LRU cache holding the executables' ELF information.
 	elfInfoCacheTTL = 6 * time.Hour
@@ -71,19 +73,29 @@ type Config struct {
 	FilterErrorFrames     bool
 	IncludeEnvVars        libpf.Set[string]
 	ProcessMetaEnrichers  []process.MetaEnricher
+	// Origins assigns origin IDs and their metadata and hooks; nil creates
+	// an empty registry.
+	Origins *OriginRegistry
 }
 
 // New creates a new ProcessManager which is responsible for keeping track of loading
-// and unloading of symbols for processes.
-func New(ctx context.Context, cfg Config) (*ProcessManager, error) {
+// and unloading of symbols for processes. It starts background goroutines; the caller
+// must call Close to stop them.
+func New(cfg Config) (*ProcessManager, error) {
+	if cfg.Origins == nil {
+		cfg.Origins = &OriginRegistry{}
+	}
 	if cfg.ExecutableReporter == nil {
 		cfg.ExecutableReporter = executableReporterStub{}
+	}
+	if cfg.TraceReporter == nil {
+		cfg.TraceReporter = traceReporterStub{}
 	}
 	if cfg.FrameCacheSize == 0 {
 		cfg.FrameCacheSize = DefaultFrameCacheSize
 	}
 
-	elfInfoCache, err := lru.New[util.OnDiskFileIdentifier, elfInfo](elfInfoCacheSize,
+	elfInfoCache, err := lru.New[util.OnDiskFileIdentifier, elfInfo](ELFInfoCacheSize,
 		util.OnDiskFileIdentifier.Hash32)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create elfInfoCache: %v", err)
@@ -100,12 +112,7 @@ func New(ctx context.Context, cfg Config) (*ProcessManager, error) {
 		return nil, fmt.Errorf("unable to create ExecutableInfoManager: %v", err)
 	}
 
-	periodiccaller.Start(ctx, cfg.ExecutableUnloadDelay, func() {
-		err := em.CleanupUnused(cfg.ExecutableUnloadDelay)
-		if err != nil {
-			log.Errorf("Failed to cleanup unused executables: %v", err)
-		}
-	})
+	lifecycleCtx, cancel := context.WithCancel(context.Background())
 
 	interpreters := make(map[libpf.PID]map[util.OnDiskFileIdentifier]interpreter.Instance)
 	var ks kallsyms.Resolver
@@ -114,9 +121,9 @@ func New(ctx context.Context, cfg Config) (*ProcessManager, error) {
 	}
 
 	metaEnrichers := make([]process.MetaEnricher, 0, len(cfg.ProcessMetaEnrichers)+2)
-	if len(cfg.IncludeEnvVars) > 0 {
-		metaEnrichers = append(metaEnrichers, process.NewEnvVarsEnricher(cfg.IncludeEnvVars))
-	}
+	// Cloned: the enricher closure outlives New, and the caller owns cfg.
+	metaEnrichers = append(metaEnrichers, process.NewEnvVarsEnricher(
+		maps.Clone(cfg.IncludeEnvVars), processcontext.EnvVarSet()))
 
 	selfContainerEnricher, err := process.NewSelfContainerIDEnricher()
 	if err != nil {
@@ -142,9 +149,26 @@ func New(ctx context.Context, cfg Config) (*ProcessManager, error) {
 		filterErrorFrames:        cfg.FilterErrorFrames,
 		metaEnrichers:            metaEnrichers,
 		attachedProbes:           make(map[libpf.PID]map[ProbeAttacher]libpf.Void),
+		origins:                  cfg.Origins,
+		tracePool:                newTraceEventPool(),
+		traceOps:                 make(chan traceOp, traceEventQueueSize),
+		lifecycleCancel:          cancel,
 	}
 
-	collectInterpreterMetrics(ctx, pm, cfg.MonitorInterval)
+	// The auxiliary goroutines share the trace worker's WaitGroup.
+	periodiccaller.StartTracked(lifecycleCtx, &pm.workersWG, cfg.ExecutableUnloadDelay, func() {
+		err := em.CleanupUnused(cfg.ExecutableUnloadDelay)
+		if err != nil {
+			log.Errorf("Failed to cleanup unused executables: %v", err)
+		}
+	})
+
+	collectInterpreterMetrics(lifecycleCtx, pm, cfg.MonitorInterval)
+
+	// HandleTrace is a drop point: submitted traces are processed on a
+	// dedicated worker goroutine.
+	pm.workersWG.Add(1)
+	go pm.traceWorker()
 
 	return pm, nil
 }
@@ -172,15 +196,15 @@ func updateMetricSummary(ii interpreter.Instance, summary metrics.Summary) error
 	return err
 }
 
-// collectInterpreterMetrics starts a goroutine that periodically fetches and reports interpreter
-// metrics.
+// collectInterpreterMetrics starts a goroutine that periodically fetches and reports
+// interpreter metrics. The goroutine is tracked on the manager's WaitGroup.
 func collectInterpreterMetrics(ctx context.Context, pm *ProcessManager,
 	monitorInterval time.Duration,
 ) {
 	if !metrics.Enabled() {
 		return
 	}
-	periodiccaller.Start(ctx, monitorInterval, func() {
+	periodiccaller.StartTracked(ctx, &pm.workersWG, monitorInterval, func() {
 		pm.mu.RLock()
 		defer pm.mu.RUnlock()
 
@@ -212,14 +236,25 @@ func collectInterpreterMetrics(ctx context.Context, pm *ProcessManager,
 		summary[metrics.IDErrProcParse] = metrics.MetricValue(pm.mappingStats.numProcParseErrors.Swap(0))
 
 		summary.Add(dotnet.GetAndResetMetrics())
+		summary.Add(processcontext.GetAndResetMetrics())
 		summary.Add(pm.ebpf.CollectMetrics())
 
 		pm.eim.UpdateMetricSummary(summary)
 		pm.metricsAddSlice(metricSummaryToSlice(summary))
+		pm.metricsAddSlice(pm.customLabels.getAndResetMetrics())
+		pm.metricsAddSlice(pm.threadLabels.getAndResetMetrics())
 	})
 }
 
+// Close stops the background goroutines started by New and drains the trace
+// operations queue. All producers (HandleTrace, BatchSubmitted) must be stopped
+// beforehand; Close may be called multiple times in succession.
 func (pm *ProcessManager) Close() {
+	pm.lifecycleCancel()
+	if pm.closed.CompareAndSwap(false, true) {
+		close(pm.traceOps)
+	}
+	pm.workersWG.Wait()
 }
 
 func (pm *ProcessManager) symbolizeFrame(pid libpf.PID, data []uint64, frames *libpf.Frames, mapping libpf.FrameMapping) error {
@@ -242,8 +277,7 @@ func (pm *ProcessManager) symbolizeFrame(pid libpf.PID, data []uint64, frames *l
 		return nil
 	}
 
-	return fmt.Errorf("no matching interpreter instance (of len %d): %w",
-		len(pm.interpreters[pid]), errSymbolizationNotSupported)
+	return errSymbolizationNotSupported
 }
 
 func (pm *ProcessManager) appendKernelFrames(addrs []uint64, dst *libpf.Frames) (uint64, uint64) {
@@ -334,88 +368,148 @@ func (pm *ProcessManager) convertFrame(pid libpf.PID, ef libpf.EbpfFrame, dst *l
 	return false
 }
 
-func (pm *ProcessManager) maybeNotifyAPMAgent(
-	rawTrace *libpf.EbpfTrace, trace *libpf.Trace, count uint16,
-) string {
-	pm.mu.RLock()
-	// Keeping the lock until end of the function is needed because inner map can be modified
-	// concurrently (by synchronizeMappings/newFrameMapping).
-	defer pm.mu.RUnlock()
-	pidInterp, ok := pm.interpreters[rawTrace.PID]
-	if !ok {
-		return ""
-	}
-	var serviceName string
-	for _, mapping := range pidInterp {
-		if apm, ok := mapping.(*apmint.Instance); ok {
-			apm.NotifyAPMAgent(rawTrace.PID, rawTrace, trace.Hash(), count)
-			if serviceName != "" {
-				log.Warnf("Overwriting APM service name from '%s' to '%s' for PID %d",
-					serviceName,
-					apm.APMServiceName(),
-					rawTrace.PID)
-			}
-			// It's pretty unusual to have more than one APM agent in a
-			// single process, but in case there is, just pick the last one.
-			serviceName = apm.APMServiceName()
-		}
-	}
-
-	return serviceName
-}
-
 func hashFrameCacheKey(fk frameCacheKey) uint32 {
 	return uint32(xxh3.Hash(pfunsafe.FromPointer(&fk)))
 }
 
-// HandleTrace processes and reports the given eBPF trace. Process metadata
-// is looked up here rather than at trace-receive time as EbpfTrace carries
-// only data sourced from eBPF. If the process has already exited and been evicted,
-// the trace is reported without that enrichment. This function is not re-entrant
-// due to frameCache not being synced. If the tracer is later updated to distribute
-// trace handling to a goroutine pool, the caching strategy needs to be updated
-// accordingly.
-func (pm *ProcessManager) HandleTrace(bpfTrace *libpf.EbpfTrace, profileType *samples.TypeMetadata) *libpf.Trace {
-	procMeta := pm.metaForPID(bpfTrace.PID)
+// HandleTrace is the drop point for a raw trace_events ring buffer record:
+// copied, validated and queued; the worker decodes it, dispatches the
+// origin's hooks, symbolizes and reports it. Blocks while the queue is full.
+//
+// A returned error indicates a layout-breaking record; the caller should
+// stop processing traces.
+func (pm *ProcessManager) HandleTrace(raw []byte) error {
+	e, err := pm.copyAndValidateTrace(raw)
+	if err != nil {
+		return err
+	}
+
+	pm.submit(traceOp{event: e})
+	return nil
+}
+
+// HandleTraceSync processes a raw trace record inline, bypassing the queue.
+// Not safe while async traces are in flight (frameCache is not synced). For
+// the coredump test harness only.
+func (pm *ProcessManager) HandleTraceSync(raw []byte) error {
+	e, err := pm.copyAndValidateTrace(raw)
+	if err != nil {
+		return err
+	}
+
+	pm.processTrace(e)
+	return nil
+}
+
+// UnloadUnusedExecutables removes all executables no longer mapped by any
+// process, without waiting for ExecutableUnloadDelay. For the coredump test
+// harness only.
+func (pm *ProcessManager) UnloadUnusedExecutables() error {
+	return pm.eim.CleanupUnused(0)
+}
+
+// copyAndValidateTrace copies a raw record into a pooled trace event and
+// validates it; a returned error indicates a layout-breaking record.
+func (pm *ProcessManager) copyAndValidateTrace(raw []byte) (*traceEvent, error) {
+	if len(raw) > traceRecordMaxSize {
+		return nil, fmt.Errorf("%d > %d: %w", len(raw), traceRecordMaxSize, ErrRecordUnexpectedSize)
+	}
+
+	e := pm.tracePool.Get().(*traceEvent)
+	// Reset metadata fields while keeping the pooled raw backing slice.
+	*e = traceEvent{raw: e.raw}
+	e.recordLen = copy(e.rawBytes(), raw)
+	// Validate the copy, so validation and decoding always see the same bytes.
+	if err := validateRecord(e.rawBytes()[:e.recordLen]); err != nil {
+		pm.tracePool.Put(e)
+		return nil, err
+	}
+	return e, nil
+}
+
+// processTrace decodes, dispatches and symbolizes a pooled trace event.
+func (pm *ProcessManager) processTrace(e *traceEvent) {
+	if err := pm.decodeTrace(e); err != nil {
+		log.Warnf("unexpected error handling trace: %v", err)
+		pm.tracePool.Put(e)
+		return
+	}
+
+	entry := pm.origins.Lookup(e.Origin)
+	if entry == nil {
+		log.Warnf("dropping trace with unknown origin %d", e.Origin)
+		pm.tracePool.Put(e)
+		return
+	}
+
+	// The trace context aliases the pooled event.
+	ctx := &TraceContext{
+		Origin:        e.Origin,
+		PID:           e.PID,
+		TID:           e.TID,
+		KTime:         times.KTime(e.KTime),
+		Comm:          e.Comm,
+		TraceID:       e.TraceID,
+		SpanID:        e.SpanID,
+		ContextValues: e.ContextValues,
+	}
+	if !entry.Hooks.PreHandleTrace(ctx) {
+		pm.tracePool.Put(e)
+		return
+	}
+
+	trace, meta := pm.handleDecodedTrace(e, entry.Meta)
+	ctx.ResourceKey = meta.ResourceKey()
+	ctx.EnvVars = meta.EnvVars
+	ctx.ResourceAttrs = meta.ResourceAttrs
+
+	// The context aliases the pooled record: pool the event only after the
+	// hook ran.
+	entry.Hooks.PostHandleTrace(ctx, trace)
+	pm.tracePool.Put(e)
+}
+
+// handleDecodedTrace processes and reports the given decoded trace event,
+// returning the trace and the metadata it was reported with.
+// Process metadata is looked up here rather than at trace-receive time; if
+// the process already exited, the trace is reported without enrichment.
+// Not re-entrant: frameCache is not synced.
+func (pm *ProcessManager) handleDecodedTrace(e *traceEvent,
+	profileType *samples.TypeMetadata) (*libpf.Trace, *samples.TraceEventMeta) {
+	procMeta, resourceAttrs := pm.metaForPID(e.PID)
 	meta := &samples.TraceEventMeta{
-		Timestamp:      libpf.UnixTime64(times.KTime(bpfTrace.KTime).UnixNano()),
-		Comm:           bpfTrace.Comm,
-		PID:            bpfTrace.PID,
-		TID:            bpfTrace.TID,
-		APMServiceName: "", // filled in below
-		CPU:            bpfTrace.CpuID,
+		Timestamp:      libpf.UnixTime64(times.KTime(e.KTime).UnixNano()),
+		Comm:           e.Comm,
+		PID:            e.PID,
+		TID:            e.TID,
+		CPU:            e.CpuID,
 		ExecutablePath: procMeta.Executable,
 		ContainerID:    procMeta.ContainerID,
 		ProfileType:    profileType,
-		Value:          bpfTrace.Value,
+		ContextValues:  e.ContextValues,
 		EnvVars:        procMeta.EnvVariables,
-		TraceID:        bpfTrace.APMTraceID,
-		SpanID:         bpfTrace.APMTransactionID,
+		ResourceAttrs:  resourceAttrs,
+		TraceID:        e.TraceID,
+		SpanID:         e.SpanID,
 		ExtraMeta:      procMeta.ExtraMeta,
 	}
 
-	pid := bpfTrace.PID
+	pid := e.PID
 	trace := &libpf.Trace{
-		Frames:       make(libpf.Frames, 0, int(bpfTrace.NumKernelFrames)+int(bpfTrace.NumFrames)),
-		CustomLabels: bpfTrace.CustomLabels,
+		Frames:       make(libpf.Frames, 0, len(e.KernelFrames)+int(e.NumFrames)),
+		CustomLabels: e.CustomLabels,
 	}
 
 	cacheMiss := uint64(0)
 	cacheHit := uint64(0)
 
-	numKernelFrames := int(bpfTrace.NumKernelFrames)
-	if numKernelFrames > len(bpfTrace.FrameData) {
-		log.Errorf("Kernel frame count %d exceeds frame data length %d", numKernelFrames, len(bpfTrace.FrameData))
-		numKernelFrames = len(bpfTrace.FrameData)
-	}
-	if numKernelFrames > 0 {
-		hits, misses := pm.appendKernelFrames(bpfTrace.FrameData[:numKernelFrames], &trace.Frames)
+	if len(e.KernelFrames) > 0 {
+		hits, misses := pm.appendKernelFrames(e.KernelFrames, &trace.Frames)
 		cacheHit += hits
 		cacheMiss += misses
 	}
 
-	userFrameData := bpfTrace.FrameData[numKernelFrames:]
-	for frames := libpf.EbpfFrame(userFrameData); len(frames) > 0; frames = frames[frames.Length():] {
+	for frames := libpf.EbpfFrame(e.FrameData); len(frames) > 0; frames = frames[frames.Length():] {
 		frame := frames[:frames.Length()]
 		if frame.Flags().Error() {
 			if !pm.filterErrorFrames {
@@ -460,11 +554,9 @@ func (pm *ProcessManager) HandleTrace(bpfTrace *libpf.EbpfTrace, profileType *sa
 	}
 	pm.mu.RUnlock()
 
-	meta.APMServiceName = pm.maybeNotifyAPMAgent(bpfTrace, trace, 1)
-
 	if err := pm.traceReporter.ReportTraceEvent(trace, meta); err != nil {
 		log.Errorf("Failed to report trace event: %v", err)
 	}
 
-	return trace
+	return trace, meta
 }

@@ -9,6 +9,7 @@ package beam // import "go.opentelemetry.io/ebpf-profiler/interpreter/beam"
 // that share the same bytecode, such as Elixir and Gleam.
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -131,7 +132,9 @@ type beamInstance struct {
 }
 
 func GetLoader(_ Config) interpreter.Loader {
-	return loader
+	return interpreter.NewLoader(loader, []interpreter.InterpreterResource{
+		{MapName: BPFMapName, ProgID: uint32(support.ProgUnwindBEAM), ProgName: "unwind_beam"},
+	})
 }
 
 func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpreter.Data, error) {
@@ -294,7 +297,7 @@ func (d *beamData) Attach(ebpf interpreter.EbpfHandler, pid libpf.PID, bias libp
 	data := support.BEAMProcInfo{
 		R:                     uint64(bias + d.r),
 		The_active_code_index: uint64(bias + d.theActiveCodeIndex),
-		Beam_normal_exit:      uint64(bias + d.beamNormalExit),
+		Beam_normal_exit:      rm.Uint64(bias + d.beamNormalExit),
 		Ranges_sizeof:         uint8(d.vmStructs.ranges.sizeOf),
 	}
 
@@ -389,7 +392,22 @@ func (i *beamInstance) SynchronizeMappings(ebpf interpreter.EbpfHandler, _ repor
 	return nil
 }
 
-func (i *beamInstance) Detach(interpreter.EbpfHandler, libpf.PID) error {
+func (i *beamInstance) Detach(ebpf interpreter.EbpfHandler, pid libpf.PID) error {
+	err := ebpf.DeleteProcData(libpf.BEAM, pid)
+	failed := 0
+	for prefix := range i.prefixes {
+		if err2 := ebpf.DeletePidInterpreterMapping(pid, prefix); err2 != nil {
+			log.Debugf("Failed to remove page 0x%x/%d for PID %d: %v",
+				prefix.Key, prefix.Length, pid, err2)
+			failed++
+		}
+	}
+	if failed > 0 {
+		err = errors.Join(err, fmt.Errorf("failed to remove %d pages", failed))
+	}
+	if err != nil {
+		return fmt.Errorf("failed to detach beamInstance from PID %d: %w", pid, err)
+	}
 	return nil
 }
 

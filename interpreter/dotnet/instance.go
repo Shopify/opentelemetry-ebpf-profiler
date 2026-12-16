@@ -214,13 +214,13 @@ type dotnetInstance struct {
 	// limited number of PE files mapped in, this is a map instead of a LRU.
 	moduleToPEInfo map[libpf.Address]*peInfo
 
-	// stringsHeapAddrByPE maps a peInfo (shared via globalPeCache) to the absolute
+	// stringsHeapAddrByPE maps a PE's content hash (its peInfoCache key) to the absolute
 	// process address of its #Strings heap in this process. The map is allocated
 	// once and reused across SynchronizeMappings calls: each entry is stamped
 	// with syncGen on touch, and entries not stamped this run are pruned. This
 	// avoids allocating a fresh map per sync, which fires often even when the
 	// set of loaded DLLs is stable.
-	stringsHeapAddrByPE map[*peInfo]stringsHeapEntry
+	stringsHeapAddrByPE map[peHash]stringsHeapEntry
 
 	// syncGen is incremented on every SynchronizeMappings call. Entries in
 	// stringsHeapAddrByPE carry the generation at which they were last written;
@@ -261,18 +261,38 @@ func (i *dotnetInstance) addRange(ebpf interpreter.EbpfHandler, pid libpf.PID,
 		unwinder = support.ProgUnwindDotnet10
 	}
 
-	rs := dotnetRangeSection{
-		prefixes: prefixes,
-	}
-	i.ranges[lowAddress] = rs
-
-	for _, prefix := range rs.prefixes {
+	var rs dotnetRangeSection
+	for _, prefix := range prefixes {
 		err := ebpf.UpdatePidInterpreterMapping(pid, prefix, unwinder,
 			host.FileID(stubTypeOrHdrMap), uint64(mapBase))
 		if err != nil {
 			log.Debugf("Failed to update interpreter mapping: %v", err)
+			continue
+		}
+		rs.prefixes = append(rs.prefixes, prefix)
+	}
+	i.ranges[lowAddress] = rs
+}
+
+func (i *dotnetInstance) Detach(ebpf interpreter.EbpfHandler, pid libpf.PID) error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	failed := 0
+	for _, rs := range i.ranges {
+		for _, prefix := range rs.prefixes {
+			if err := ebpf.DeletePidInterpreterMapping(pid, prefix); err != nil {
+				log.Debugf("Failed to remove page 0x%x/%d for PID %d: %v",
+					prefix.Key, prefix.Length, pid, err)
+				failed++
+			}
 		}
 	}
+	if failed > 0 {
+		return fmt.Errorf("failed to remove %d pages of dotnetInstance from PID %d",
+			failed, pid)
+	}
+	return nil
 }
 
 // walkRangeList processes stub ranges from a RangeList
@@ -650,10 +670,6 @@ func (i *dotnetInstance) getMethod(codeHeaderPtr libpf.Address) (*dotnetMethod, 
 	return method, nil
 }
 
-func (i *dotnetInstance) Detach(ebpf interpreter.EbpfHandler, pid libpf.PID) error {
-	return ebpf.DeleteProcData(libpf.Dotnet, pid)
-}
-
 func (i *dotnetInstance) getDacSlot(slot uint) libpf.Address {
 	// dotnet6 records everything as RVAs and starting dotnet7 they are pointers
 	// see: https://github.com/dotnet/runtime/pull/68065
@@ -753,7 +769,7 @@ func (i *dotnetInstance) SynchronizeMappings(ebpf interpreter.EbpfHandler,
 				stringsHeapAddr := resolveStringsHeapAddr(last.info, m)
 				if stringsHeapAddr != 0 {
 					stringsResolved = true
-					i.stringsHeapAddrByPE[last.info] = stringsHeapEntry{
+					i.stringsHeapAddrByPE[last.info.hash] = stringsHeapEntry{
 						addr: stringsHeapAddr,
 						gen:  i.syncGen,
 					}
@@ -787,7 +803,7 @@ func (i *dotnetInstance) SynchronizeMappings(ebpf interpreter.EbpfHandler,
 		stringsHeapAddr := resolveStringsHeapAddr(info, m)
 		if stringsHeapAddr != 0 {
 			stringsResolved = true
-			i.stringsHeapAddrByPE[info] = stringsHeapEntry{
+			i.stringsHeapAddrByPE[info.hash] = stringsHeapEntry{
 				addr: stringsHeapAddr,
 				gen:  i.syncGen,
 			}
@@ -932,7 +948,7 @@ func (i *dotnetInstance) Symbolize(ef libpf.EbpfFrame, frames *libpf.Frames, _ l
 			Type:            libpf.DotnetFrame,
 			AddressOrLineno: libpf.AddressOrLineno(pcOffset),
 			FunctionName: module.resolveR2RMethodName(pcOffset, i.rm,
-				i.stringsHeapAddrByPE[module].addr),
+				i.stringsHeapAddrByPE[module.hash].addr),
 			SourceFile: module.simpleName,
 			Mapping:    module.mapping,
 		})
@@ -969,7 +985,7 @@ func (i *dotnetInstance) Symbolize(ef libpf.EbpfFrame, frames *libpf.Frames, _ l
 		lineID := libpf.AddressOrLineno(0xf0000000+method.index)<<32 +
 			libpf.AddressOrLineno(ilOffset)
 		methodName := method.module.resolveMethodName(method.index, i.rm,
-			i.stringsHeapAddrByPE[method.module].addr)
+			i.stringsHeapAddrByPE[method.module.hash].addr)
 		frames.Append(&libpf.Frame{
 			Type:            libpf.DotnetFrame,
 			AddressOrLineno: lineID,

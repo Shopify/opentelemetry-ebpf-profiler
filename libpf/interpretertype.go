@@ -37,6 +37,8 @@ const (
 	Go InterpreterType = support.FrameMarkerGo
 	// BEAM identifies the BEAM interpreter.
 	BEAM InterpreterType = support.FrameMarkerBEAM
+	// CUDA identifies CUDA code.
+	CUDA InterpreterType = support.FrameMarkerCUDA
 )
 
 // Pseudo-interpreters without a corresponding frame type.
@@ -44,8 +46,8 @@ const (
 	// pseudoInterpreterStart marks the start of the pseudo interpreter ID space.
 	pseudoInterpreterStart InterpreterType = 0x100
 
-	// APMInt identifies the pseudo-interpreter for the APM integration.
-	APMInt InterpreterType = 0x100
+	// ThreadContext identifies the pseudo-interpreter for thread context support.
+	ThreadContext InterpreterType = 0x101
 )
 
 // Frame converts the interpreter type into the corresponding frame type.
@@ -61,19 +63,20 @@ var interpreterTypeToString = map[InterpreterType]string{
 	UnknownInterp: "unknown",
 	PHP:           "php",
 	// OTel SemConv does not differentiate between jitted code and interpreted code.
-	PHPJIT:  "php",
-	Python:  "cpython",
-	Native:  "native",
-	Kernel:  "kernel",
-	HotSpot: "jvm",
-	Ruby:    "ruby",
-	Perl:    "perl",
-	V8:      "v8js",
-	Dotnet:  "dotnet",
-	BEAM:    "beam",
-	APMInt:  "apm-integration",
-	LuaJIT:  "luajit",
-	Go:      "go",
+	PHPJIT:        "php",
+	Python:        "cpython",
+	Native:        "native",
+	Kernel:        "kernel",
+	HotSpot:       "jvm",
+	Ruby:          "ruby",
+	Perl:          "perl",
+	V8:            "v8js",
+	Dotnet:        "dotnet",
+	BEAM:          "beam",
+	ThreadContext: "thread-context",
+	LuaJIT:        "luajit",
+	Go:            "go",
+	CUDA:          "cuda",
 }
 
 var stringToInterpreterType = make(map[string]InterpreterType, len(interpreterTypeToString))

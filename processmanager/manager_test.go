@@ -2,8 +2,10 @@ package processmanager
 
 import (
 	"os"
+	"path"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 	"unique"
@@ -34,10 +36,17 @@ func (nopEbpf) UpdateProcData(libpf.InterpreterType, libpf.PID, unsafe.Pointer) 
 
 type traceCapture struct {
 	traces []*libpf.Trace
+	keys   []samples.ResourceKey
+	// onReport, when set, is called for each reported trace.
+	onReport func()
 }
 
-func (tc *traceCapture) ReportTraceEvent(trace *libpf.Trace, _ *samples.TraceEventMeta) error {
+func (tc *traceCapture) ReportTraceEvent(trace *libpf.Trace, meta *samples.TraceEventMeta) error {
 	tc.traces = append(tc.traces, trace)
+	tc.keys = append(tc.keys, meta.ResourceKey())
+	if tc.onReport != nil {
+		tc.onReport()
+	}
 	return nil
 }
 
@@ -50,7 +59,7 @@ func (f fakeKernelSymbols) Snapshot() kallsyms.Snapshot {
 }
 
 func TestNewConfiguresFrameCacheSize(t *testing.T) {
-	pm, err := New(t.Context(), Config{
+	pm, err := New(Config{
 		InterpretersConfig:    interpreterconfig.NoInterpreters(),
 		MonitorInterval:       time.Hour,
 		ExecutableUnloadDelay: time.Hour,
@@ -59,10 +68,60 @@ func TestNewConfiguresFrameCacheSize(t *testing.T) {
 		IncludeEnvVars:        libpf.Set[string]{},
 	})
 	require.NoError(t, err)
+	t.Cleanup(pm.Close)
 
 	pm.frameCache.Add(frameCacheKey{data: [3]uint64{1}}, libpf.Frames{})
 	pm.frameCache.Add(frameCacheKey{data: [3]uint64{2}}, libpf.Frames{})
 	require.Equal(t, 1, pm.frameCache.Len())
+}
+
+// enrichEnvVars runs the configured enrichers against a synthetic
+// /proc/PID/environ holding env.
+func enrichEnvVars(t *testing.T, pm *ProcessManager, env ...string) process.Meta {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(path.Join(dir, "environ"),
+		[]byte(strings.Join(env, "\000")+"\000"), 0o600))
+	var meta process.Meta
+	for _, e := range pm.metaEnrichers {
+		e.EnrichMeta(dir+"/", &meta)
+	}
+	return meta
+}
+
+func TestNewSeparatesCapturedAndReportedEnvVars(t *testing.T) {
+	requestedEnvVars := libpf.Set[string]{"FOO": {}}
+	pm, err := New(Config{
+		InterpretersConfig:    interpreterconfig.NoInterpreters(),
+		MonitorInterval:       time.Hour,
+		ExecutableUnloadDelay: time.Hour,
+		EbpfHandler:           &testEbpfHandler{},
+		IncludeEnvVars:        requestedEnvVars,
+	})
+	require.NoError(t, err)
+	t.Cleanup(pm.Close)
+
+	meta := enrichEnvVars(t, pm,
+		"FOO=foo", "OTEL_SERVICE_NAME=svc", "OTEL_RESOURCE_ATTRIBUTES=k=v", "BAR=bar")
+
+	// Only the user-requested env vars may be reported.
+	assert.Equal(t, map[libpf.String]libpf.String{
+		libpf.Intern("FOO"): libpf.Intern("foo"),
+	}, meta.EnvVariables)
+
+	// The env vars used to derive process context are captured for internal use only.
+	assert.Equal(t, map[libpf.String]libpf.String{
+		libpf.Intern("OTEL_SERVICE_NAME"):        libpf.Intern("svc"),
+		libpf.Intern("OTEL_RESOURCE_ATTRIBUTES"): libpf.Intern("k=v"),
+	}, meta.InternalEnvVariables)
+
+	// New must not add the internal env vars to the caller's set.
+	assert.Equal(t, libpf.Set[string]{"FOO": {}}, requestedEnvVars)
+
+	// Later mutations of the caller's set must not reach the enricher.
+	requestedEnvVars["BAR"] = libpf.Void{}
+	meta = enrichEnvVars(t, pm, "BAR=bar")
+	assert.Empty(t, meta.EnvVariables)
 }
 
 func TestKernelFramesUseSharedFrameCacheHit(t *testing.T) {
@@ -85,9 +144,8 @@ func TestKernelFramesUseSharedFrameCacheHit(t *testing.T) {
 	}
 
 	for range 2 {
-		pm.HandleTrace(&libpf.EbpfTrace{
-			NumKernelFrames: 1,
-			FrameData:       []uint64{uint64(address)},
+		pm.handleDecodedTrace(&traceEvent{
+			KernelFrames: []uint64{uint64(address)},
 		}, nil)
 	}
 
@@ -122,9 +180,8 @@ func TestKernelFrameCacheIgnoresInvalidEntries(t *testing.T) {
 		traceReporter: capture,
 	}
 
-	pm.HandleTrace(&libpf.EbpfTrace{
-		NumKernelFrames: 1,
-		FrameData:       []uint64{uint64(address)},
+	pm.handleDecodedTrace(&traceEvent{
+		KernelFrames: []uint64{uint64(address)},
 	}, nil)
 
 	require.Len(t, capture.traces, 1)
@@ -167,10 +224,9 @@ func TestFrameCacheCrossProcessPollution(t *testing.T) {
 	realPID := libpf.PID(os.Getpid())
 	pid := process.New(realPID, realPID)
 	elfRef := pfelf.NewReference(exec, pid)
-	loaderInfo := interpreter.NewLoaderInfo(goHostFileID, elfRef, nil)
 	rm := remotememory.NewProcessVirtualMemory(realPID)
 
-	goData, err := golang.GetLoader(golang.Config{})(nil, loaderInfo)
+	goData, err := golang.GetLoader(golang.Config{}).Load(nil, interpreter.NewLoaderInfo(goHostFileID, elfRef, nil))
 	require.NoError(t, err)
 	goInstance, err := goData.Attach(nopEbpf{}, realPID, 0x0, rm)
 	require.NoError(t, err)
@@ -236,7 +292,7 @@ func TestFrameCacheCrossProcessPollution(t *testing.T) {
 	libcFrame := libpf.NewEbpfFrame(libpf.NativeFrame, 0, 2, uint64(pc))
 	libcFrame[1] = uint64(libcHostFileID)
 
-	pm.HandleTrace(&libpf.EbpfTrace{
+	pm.handleDecodedTrace(&traceEvent{
 		PID:       goPID,
 		TID:       goPID,
 		NumFrames: 1,
@@ -251,7 +307,7 @@ func TestFrameCacheCrossProcessPollution(t *testing.T) {
 	assert.Equal(t, libpf.NativeFrame, goFrame.Type)
 	assert.Empty(t, goFrame.FunctionName.String())
 
-	pm.HandleTrace(&libpf.EbpfTrace{
+	pm.handleDecodedTrace(&traceEvent{
 		PID:       catPID,
 		TID:       catPID,
 		NumFrames: 1,
@@ -300,13 +356,13 @@ func TestFrameCacheSharesNativeFallbackFramesAcrossProcesses(t *testing.T) {
 	nativeFrame := libpf.NewEbpfFrame(libpf.NativeFrame, 0, 2, 0x222a0)
 	nativeFrame[1] = uint64(fileID)
 
-	pm.HandleTrace(&libpf.EbpfTrace{
+	pm.handleDecodedTrace(&traceEvent{
 		PID:       firstPID,
 		TID:       firstPID,
 		NumFrames: 1,
 		FrameData: nativeFrame,
 	}, nil)
-	pm.HandleTrace(&libpf.EbpfTrace{
+	pm.handleDecodedTrace(&traceEvent{
 		PID:       secondPID,
 		TID:       secondPID,
 		NumFrames: 1,

@@ -1,13 +1,11 @@
 *.o
 *.d
 *.pb.go
+*.baseline
 .cache
 /.idea
 /go
-ebpf-profiler
 ci-kernels
-# Ignore target directory
-target/*
 
 # auto-generated bin files
 cmd/otelcol-ebpf-profiler/*.go

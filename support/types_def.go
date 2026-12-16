@@ -11,6 +11,7 @@ import (
 
 /*
 #include "./ebpf/types.h"
+#include "./ebpf/usdt_defs.h"
 #include "./ebpf/frametypes.h"
 #include "./ebpf/v8_tracer.h"
 #include "./ebpf/luajit.h"
@@ -32,6 +33,7 @@ const (
 	FrameMarkerLuaJIT  = C.FRAME_MARKER_LUAJIT
 	FrameMarkerBEAM    = C.FRAME_MARKER_BEAM
 	FrameMarkerGo      = C.FRAME_MARKER_GO
+	FrameMarkerCUDA    = C.FRAME_MARKER_CUDA
 )
 
 const (
@@ -51,7 +53,6 @@ const (
 	ProgUnwindV8       = C.PROG_UNWIND_V8
 	ProgUnwindDotnet   = C.PROG_UNWIND_DOTNET
 	ProgUnwindDotnet10 = C.PROG_UNWIND_DOTNET10
-	ProgGoLabels       = C.PROG_GO_LABELS
 	ProgUnwindBEAM     = C.PROG_UNWIND_BEAM
 	ProgUnwindLuaJIT   = C.PROG_UNWIND_LUAJIT
 )
@@ -66,6 +67,11 @@ const (
 	EventTypeGenericPID = C.EVENT_TYPE_GENERIC_PID
 )
 
+const (
+	SysAnalysisReadMem  = C.SYS_ANALYSIS_READ_MEM
+	SysAnalysisReadTask = C.SYS_ANALYSIS_READ_TASK
+)
+
 const UnwindInfoMaxEntries = C.UNWIND_INFO_MAX_ENTRIES
 
 const (
@@ -75,6 +81,37 @@ const (
 const (
 	BitWidthPID  = C.BIT_WIDTH_PID
 	BitWidthPage = C.BIT_WIDTH_PAGE
+)
+
+const (
+	USDTMaxArguments = C.USDT_MAX_ARGUMENTS
+
+	USDTArgumentConstant            uint8 = C.USDT_ARGUMENT_CONSTANT
+	USDTArgumentRegister            uint8 = C.USDT_ARGUMENT_REGISTER
+	USDTArgumentRegisterDereference uint8 = C.USDT_ARGUMENT_REGISTER_DEREFERENCE
+
+	USDTAMD64PtRegsRAXOffset uint16 = C.USDT_AMD64_PT_REGS_RAX_OFFSET
+	USDTAMD64PtRegsRBXOffset uint16 = C.USDT_AMD64_PT_REGS_RBX_OFFSET
+	USDTAMD64PtRegsRCXOffset uint16 = C.USDT_AMD64_PT_REGS_RCX_OFFSET
+	USDTAMD64PtRegsRDXOffset uint16 = C.USDT_AMD64_PT_REGS_RDX_OFFSET
+	USDTAMD64PtRegsRSIOffset uint16 = C.USDT_AMD64_PT_REGS_RSI_OFFSET
+	USDTAMD64PtRegsRDIOffset uint16 = C.USDT_AMD64_PT_REGS_RDI_OFFSET
+	USDTAMD64PtRegsRBPOffset uint16 = C.USDT_AMD64_PT_REGS_RBP_OFFSET
+	USDTAMD64PtRegsRSPOffset uint16 = C.USDT_AMD64_PT_REGS_RSP_OFFSET
+	USDTAMD64PtRegsR8Offset  uint16 = C.USDT_AMD64_PT_REGS_R8_OFFSET
+	USDTAMD64PtRegsR9Offset  uint16 = C.USDT_AMD64_PT_REGS_R9_OFFSET
+	USDTAMD64PtRegsR10Offset uint16 = C.USDT_AMD64_PT_REGS_R10_OFFSET
+	USDTAMD64PtRegsR11Offset uint16 = C.USDT_AMD64_PT_REGS_R11_OFFSET
+	USDTAMD64PtRegsR12Offset uint16 = C.USDT_AMD64_PT_REGS_R12_OFFSET
+	USDTAMD64PtRegsR13Offset uint16 = C.USDT_AMD64_PT_REGS_R13_OFFSET
+	USDTAMD64PtRegsR14Offset uint16 = C.USDT_AMD64_PT_REGS_R14_OFFSET
+	USDTAMD64PtRegsR15Offset uint16 = C.USDT_AMD64_PT_REGS_R15_OFFSET
+	USDTAMD64PtRegsRIPOffset uint16 = C.USDT_AMD64_PT_REGS_RIP_OFFSET
+
+	USDTARM64PtRegsX0Offset     uint16 = C.USDT_ARM64_PT_REGS_X0_OFFSET
+	USDTARM64PtRegsRegisterSize uint16 = C.USDT_ARM64_PT_REGS_REGISTER_SIZE
+	USDTARM64PtRegsSPOffset     uint16 = C.USDT_ARM64_PT_REGS_SP_OFFSET
+	USDTARM64PtRegsPCOffset     uint16 = C.USDT_ARM64_PT_REGS_PC_OFFSET
 )
 
 const (
@@ -98,42 +135,47 @@ const (
 	HSTSIDSegMapMask      = C.HS_TSID_SEG_MAP_MASK
 )
 
-type ApmSpanID C.ApmSpanID
-type ApmTraceID C.ApmTraceID
-type CustomLabel C.CustomLabel
-type CustomLabelsArray C.CustomLabelsArray
+type SpanID C.SpanID
+type TraceID C.TraceID
 type Event C.Event
+type GolangLabel C.GolangLabel
 type OffsetRange C.OffsetRange
 type PIDPage C.PIDPage
 type PIDPageMappingInfo C.PIDPageMappingInfo
+type PIDNamespaceLayout C.PIDNamespaceLayout
+type USDTArgumentSpec C.USDTArgumentSpec
+type USDTSpec C.USDTSpec
+type USDTSpecKey C.USDTSpecKey
 type StackDelta C.StackDelta
-type StackDeltaPageInfo C.StackDeltaPageInfo
-type StackDeltaPageKey C.StackDeltaPageKey
+type StackDeltaPair C.StackDeltaPair
+type StackDeltaMeta C.StackDeltaMeta
+type StackDeltaPageDesc C.StackDeltaPageDesc
 type SystemAnalysis C.SystemAnalysis
 type TSDInfo C.TSDInfo
-type DTVInfo C.DTVInfo
+type TLSVarInfo C.TLSVarInfo
 type Trace C.Trace
 type UnwindInfo C.UnwindInfo
 
-type ApmIntProcInfo C.ApmIntProcInfo
 type BEAMProcInfo C.BEAMProcInfo
-type DotnetProcInfo C.DotnetProcInfo
 type GoRuntimeOffsets C.GoRuntimeOffsets
 type HotspotProcInfo C.HotspotProcInfo
 type PHPProcInfo C.PHPProcInfo
 type PerlProcInfo C.PerlProcInfo
 type PyProcInfo C.PyProcInfo
 type RubyProcInfo C.RubyProcInfo
+type ThreadContextProcInfo C.ThreadContextProcInfo
 type V8ProcInfo C.V8ProcInfo
+type LuaJITProcInfo C.LuaJITProcInfo
 
 const (
-	Sizeof_StackDelta = C.sizeof_StackDelta
-	Sizeof_Trace      = C.sizeof_Trace
+	Sizeof_StackDelta    = C.sizeof_StackDelta
+	Sizeof_TraceHeader   = C.sizeof_Trace
+	Sizeof_TraceWithData = C.sizeof_Trace + C.sizeof_TraceData
+	Sizeof_GolangLabel   = C.sizeof_GolangLabel
 
-	sizeof_ApmIntProcInfo = C.sizeof_ApmIntProcInfo
-	sizeof_DotnetProcInfo = C.sizeof_DotnetProcInfo
-	sizeof_PHPProcInfo    = C.sizeof_PHPProcInfo
-	sizeof_RubyProcInfo   = C.sizeof_RubyProcInfo
+	sizeof_PHPProcInfo           = C.sizeof_PHPProcInfo
+	sizeof_RubyProcInfo          = C.sizeof_RubyProcInfo
+	sizeof_ThreadContextProcInfo = C.sizeof_ThreadContextProcInfo
 )
 
 const (
@@ -153,11 +195,10 @@ const (
 	UnwindRegX86R8   uint8 = C.UNWIND_REG_X86_R8
 
 	// UnwindFlag values from the C header file
-	UnwindFlagCommand    uint8 = C.UNWIND_FLAG_COMMAND
-	UnwindFlagFrame      uint8 = C.UNWIND_FLAG_FRAME
-	UnwindFlagLeafOnly   uint8 = C.UNWIND_FLAG_LEAF_ONLY
-	UnwindFlagDerefCfa   uint8 = C.UNWIND_FLAG_DEREF_CFA
-	UnwindFlagRegisterRA uint8 = C.UNWIND_FLAG_REGISTER_RA
+	UnwindFlagCommand  uint8 = C.UNWIND_FLAG_COMMAND
+	UnwindFlagFrame    uint8 = C.UNWIND_FLAG_FRAME
+	UnwindFlagLeafOnly uint8 = C.UNWIND_FLAG_LEAF_ONLY
+	UnwindFlagDerefCfa uint8 = C.UNWIND_FLAG_DEREF_CFA
 
 	// UnwindCommands from the C header file
 	UnwindCommandInvalid      int32 = C.UNWIND_COMMAND_INVALID
@@ -166,6 +207,7 @@ const (
 	UnwindCommandSignal       int32 = C.UNWIND_COMMAND_SIGNAL
 	UnwindCommandFramePointer int32 = C.UNWIND_COMMAND_FRAME_POINTER
 	UnwindCommandGoAsmcgocall int32 = C.UNWIND_COMMAND_GO_ASMCGOCALL
+	UnwindCommandGoMorestack  int32 = C.UNWIND_COMMAND_GO_MORESTACK
 
 	// UnwindDeref handling from the C header file
 	UnwindDerefMask       int32 = C.UNWIND_DEREF_MASK
@@ -189,16 +231,15 @@ const (
 
 	V8FpContextSize = C.V8_FP_CONTEXT_SIZE
 
-	V8FileTypeMarker       = C.V8_FILE_TYPE_MARKER
-	V8FileTypeByteCode     = C.V8_FILE_TYPE_BYTECODE
-	V8FileTypeNativeSFI    = C.V8_FILE_TYPE_NATIVE_SFI
-	V8FileTypeNativeCode   = C.V8_FILE_TYPE_NATIVE_CODE
-	V8FileTypeNativeJSFunc = C.V8_FILE_TYPE_NATIVE_JSFUNC
-	V8FileTypeMask         = C.V8_FILE_TYPE_MASK
+	V8FrameTypeMarker     = C.V8_FRAME_TYPE_MARKER
+	V8FrameTypeByteCode   = C.V8_FRAME_TYPE_BYTECODE
+	V8FrameTypeNativeSFI  = C.V8_FRAME_TYPE_NATIVE_SFI
+	V8FrameTypeNativeCode = C.V8_FRAME_TYPE_NATIVE_CODE
+	V8FrameTypeMask       = C.V8_FRAME_TYPE_MASK
 
-	V8LineCookieShift = C.V8_LINE_COOKIE_SHIFT
-	V8LineCookieMask  = C.V8_LINE_COOKIE_MASK
-	V8LineDeltaMask   = C.V8_LINE_DELTA_MASK
+	V8DataDeltaMask     = C.V8_DATA_DELTA_MASK
+	V8DataCodeKindShift = C.V8_DATA_CODE_KIND_SHIFT
+	V8DataCodeKindMask  = C.V8_DATA_CODE_KIND_MASK
 
 	RubyFrameTypeNone     = C.RUBY_FRAME_TYPE_NONE
 	RubyFrameTypeCmeIseq  = C.RUBY_FRAME_TYPE_CME_ISEQ
@@ -209,6 +250,10 @@ const (
 
 	LJCframeSpaceX86 = C.LUAJIT_CFRAME_SPACE_X86_64
 	LJCframeSpaceArm = C.LUAJIT_CFRAME_SPACE_AARCH64
+	LJJitMarker      = C.LUAJIT_JIT_MARKER
+	LJFFIFunc        = C.LUAJIT_FFI_FUNC
+	LJNormalFrame    = C.LUAJIT_NORMAL_FRAME
+	LJGReport        = C.LUAJIT_G_REPORT
 )
 
 var MetricsTranslation = []metrics.MetricID{
@@ -290,13 +335,8 @@ var MetricsTranslation = []metrics.MetricID{
 	C.metricID_UnwindNativeErrChaseIrqStackLink:           metrics.IDUnwindNativeErrChaseIrqStackLink,
 	C.metricID_UnwindV8ErrNoProcInfo:                      metrics.IDUnwindV8ErrNoProcInfo,
 	C.metricID_UnwindNativeErrBadUnwindInfoIndex:          metrics.IDUnwindNativeErrBadUnwindInfoIndex,
-	C.metricID_UnwindApmIntErrReadTsdBase:                 metrics.IDUnwindApmIntErrReadTsdBase,
-	C.metricID_UnwindApmIntErrReadCorrBufPtr:              metrics.IDUnwindApmIntErrReadCorrBufPtr,
-	C.metricID_UnwindApmIntErrReadCorrBuf:                 metrics.IDUnwindApmIntErrReadCorrBuf,
-	C.metricID_UnwindApmIntReadSuccesses:                  metrics.IDUnwindApmIntReadSuccesses,
 	C.metricID_UnwindDotnetAttempts:                       metrics.IDUnwindDotnetAttempts,
 	C.metricID_UnwindDotnetFrames:                         metrics.IDUnwindDotnetFrames,
-	C.metricID_UnwindDotnetErrNoProcInfo:                  metrics.IDUnwindDotnetErrNoProcInfo,
 	C.metricID_UnwindDotnetErrBadFP:                       metrics.IDUnwindDotnetErrBadFP,
 	C.metricID_UnwindDotnetErrCodeHeader:                  metrics.IDUnwindDotnetErrCodeHeader,
 	C.metricID_UnwindDotnetErrCodeTooLarge:                metrics.IDUnwindDotnetErrCodeTooLarge,
@@ -319,4 +359,9 @@ var MetricsTranslation = []metrics.MetricID{
 	C.metricID_UnwindGoAsmcgocallAttempts:                 metrics.IDUnwindGoAsmcgocallAttempts,
 	C.metricID_UnwindGoAsmcgocallSuccess:                  metrics.IDUnwindGoAsmcgocallSuccess,
 	C.metricID_UnwindGoAsmcgocallUnwindFailure:            metrics.IDUnwindGoAsmcgocallUnwindFailure,
+	C.metricID_UnwindThreadContextErrReadTlsPtr:           metrics.IDUnwindThreadContextErrReadTlsPtr,
+	C.metricID_UnwindThreadContextErrReadThreadCtxBuf:     metrics.IDUnwindThreadContextErrReadThreadCtxBuf,
+	C.metricID_UnwindThreadContextReadSuccesses:           metrics.IDUnwindThreadContextReadSuccesses,
+	C.metricID_UnwindThreadContextAttrsTruncated:          metrics.IDUnwindThreadContextAttrsTruncated,
+	C.metricID_NestedEventDrop:                            metrics.IDNestedEventDrop,
 }

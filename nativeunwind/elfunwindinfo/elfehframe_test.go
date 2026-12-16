@@ -4,11 +4,10 @@
 package elfunwindinfo
 
 import (
-	"bytes"
 	"debug/elf"
 	"testing"
 
-	"go.opentelemetry.io/ebpf-profiler/libpf/pfbufio"
+	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
 	sdtypes "go.opentelemetry.io/ebpf-profiler/nativeunwind/stackdeltatypes"
 	"go.opentelemetry.io/ebpf-profiler/support"
@@ -23,7 +22,7 @@ type ehtester struct {
 	found int
 }
 
-func (e *ehtester) fdeHook(cie *cieInfo, fde *fdeInfo) bool {
+func (e *ehtester) fdeHook(cie *cieInfo, fde fdeInfo) bool {
 	e.t.Logf("FDE %x cie %x, ip %x...%x, ipLen %d (enc %x, cf %d, df %d, ra %d)",
 		fde.id, fde.ciePos, fde.ipStart, fde.ipStart+fde.ipLen, fde.ipLen,
 		cie.enc, cie.codeAlign, cie.dataAlign, cie.regRA)
@@ -31,7 +30,7 @@ func (e *ehtester) fdeHook(cie *cieInfo, fde *fdeInfo) bool {
 	return true
 }
 
-func (e *ehtester) deltaHook(ip uintptr, regs *vmRegs, info sdtypes.UnwindInfo) {
+func (e *ehtester) deltaHook(ip uintptr, regs vmRegs, info sdtypes.UnwindInfo) {
 	e.t.Logf("%016x %-12s %-5s %s",
 		ip,
 		regs.cfa.String(),
@@ -175,14 +174,13 @@ func TestParseCIE(t *testing.T) {
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			rdr := pfbufio.NewReader(bytes.NewReader(tc.data), 0, int64(len(tc.data)))
-			defer pfbufio.PutReader(rdr)
-
 			fakeReader := &reader{
-				Reader:     rdr,
 				machine:    tc.expected.initialState.arch,
 				debugFrame: tc.debugFrame,
 			}
+			defer fakeReader.Release()
+			fakeReader.Init(libpf.NewBytesView(tc.data), 0, int64(len(tc.data)))
+
 			length, marker, err := fakeReader.parseLengthAndMarker()
 			require.NoError(t, err)
 			require.Equal(t, int64(-1), marker)
@@ -223,10 +221,10 @@ func TestGetUnwindInfoX86_RegisterRA(t *testing.T) {
 				fp:  vmReg{reg: regCFA, off: 0},
 			},
 			expected: sdtypes.UnwindInfo{
-				Flags:      support.UnwindFlagRegisterRA | support.UnwindFlagLeafOnly,
-				BaseReg:    support.UnwindRegSp,
+				BaseReg:    support.UnwindRegX86RDI<<4 | support.UnwindRegSp,
+				Flags:      support.UnwindFlagLeafOnly,
 				Param:      8,
-				AuxBaseReg: support.UnwindRegX86RDI,
+				AuxBaseReg: 0, // no FP rule (cfa=RSP, fp.off=0)
 			},
 		},
 		{
@@ -246,11 +244,32 @@ func TestGetUnwindInfoX86_RegisterRA(t *testing.T) {
 				fp:  vmReg{reg: regUndefined},      // FP not specified
 			},
 			expected: sdtypes.UnwindInfo{
-				Flags:      support.UnwindFlagRegisterRA | support.UnwindFlagLeafOnly,
-				BaseReg:    support.UnwindRegSp,
+				BaseReg:    support.UnwindRegX86RDI<<4 | support.UnwindRegSp,
+				Flags:      support.UnwindFlagLeafOnly,
 				Param:      0,
-				AuxBaseReg: support.UnwindRegX86RDI,
+				AuxBaseReg: 0, // no FP rule (fp undefined)
 			},
+		},
+		{
+			// A stack root: the RA is gone, but the CFA still describes a frame.
+			name: "RA popped with CFA at the stack pointer",
+			regs: vmRegs{
+				cfa: vmReg{reg: x86RegRSP, off: 0},
+				ra:  vmReg{reg: regCFA, off: -8},
+				fp:  vmReg{reg: regCFA, off: 0},
+			},
+			expected: sdtypes.UnwindInfoStop,
+		},
+		{
+			// libcoreclr.so DelayLoad_Helper, whose second epilogue continues the
+			// CFA offset the first one left behind instead of restoring it.
+			name: "CFA below the stack pointer",
+			regs: vmRegs{
+				cfa: vmReg{reg: x86RegRSP, off: -128}, // DW_CFA_def_cfa_offset: -128
+				ra:  vmReg{reg: regCFA, off: -8},
+				fp:  vmReg{reg: regCFA, off: 0},
+			},
+			expected: sdtypes.UnwindInfoInvalid,
 		},
 	}
 

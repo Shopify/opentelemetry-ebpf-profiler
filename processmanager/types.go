@@ -4,18 +4,22 @@
 package processmanager // import "go.opentelemetry.io/ebpf-profiler/processmanager"
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 
 	lru "github.com/elastic/go-freelru"
+	"github.com/zeebo/xxh3"
 
 	"go.opentelemetry.io/ebpf-profiler/interpreter"
 	"go.opentelemetry.io/ebpf-profiler/kallsyms"
 	"go.opentelemetry.io/ebpf-profiler/libc"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
+	"go.opentelemetry.io/ebpf-profiler/libpf/pfunsafe"
 	"go.opentelemetry.io/ebpf-profiler/metrics"
 	"go.opentelemetry.io/ebpf-profiler/process"
+	"go.opentelemetry.io/ebpf-profiler/process/processcontext"
 	pmebpf "go.opentelemetry.io/ebpf-profiler/processmanager/ebpfapi"
 	eim "go.opentelemetry.io/ebpf-profiler/processmanager/execinfomanager"
 	"go.opentelemetry.io/ebpf-profiler/reporter"
@@ -140,32 +144,56 @@ type ProcessManager struct {
 	// Using a set ensures each attacher is Detach-called exactly once per PID
 	// regardless of how many matching mappings triggered Attach. Protected by mu.
 	attachedProbes map[libpf.PID]map[ProbeAttacher]libpf.Void
+
+	// origins holds the registered trace origins.
+	origins *OriginRegistry
+
+	// tracePool is a cache of decoded trace events to avoid GC pressure.
+	tracePool sync.Pool
+
+	// traceOps delivers copied trace events and cleanup boundaries to the
+	// trace worker, its only consumer.
+	traceOps chan traceOp
+
+	// exitWatermark is the capture time up to which process exit events have
+	// been cleaned up. Published under mu only after the cleanup completed.
+	exitWatermark atomic.Int64
+
+	// closed reports that traceOps was closed, making Close idempotent.
+	closed atomic.Bool
+
+	// workersWG tracks the trace worker and the auxiliary goroutines started
+	// by New; Close waits for them to exit.
+	workersWG sync.WaitGroup
+
+	// lifecycleCancel stops the auxiliary goroutines started by New.
+	lifecycleCancel context.CancelFunc
+
+	// customLabels validates custom label keys/values pulled from eBPF and
+	// tracks how many were dropped due to invalid UTF-8.
+	customLabels customLabelValidator
+
+	// threadLabels resolves thread-context label payloads and tracks how many
+	// were dropped.
+	threadLabels threadLabelResolver
 }
 
 // Mapping represents an executable memory mapping of a process.
 type Mapping struct {
+	// FrameMapping data for this mapping.
+	FrameMapping libpf.FrameMapping
+
 	// Vaddr represents the starting virtual address of the mapping.
 	Vaddr libpf.Address
 
-	// Length is the length of the mapping
-	Length uint64
-
-	// Device number of the backing file
-	Device uint64
-
-	// Inode number of the backing file
-	Inode uint64
-
-	// FrameMapping data for this mapping.
-	FrameMapping libpf.FrameMapping
+	// identity is the mappingIdentity, used to detect a replaced mapping.
+	identity uint64
 }
 
-// GetOnDiskFileIdentifier returns the OnDiskFileIdentifier for the mapping
-func (m *Mapping) GetOnDiskFileIdentifier() util.OnDiskFileIdentifier {
-	return util.OnDiskFileIdentifier{
-		DeviceID: m.Device,
-		InodeNum: m.Inode,
-	}
+// mappingIdentity hashes the length, file offset and backing file of a mapping.
+func mappingIdentity(m *process.RawMapping) uint64 {
+	key := [...]uint64{m.Length, m.FileOffset, m.Device, m.Inode}
+	return xxh3.Hash(pfunsafe.FromPointer(&key))
 }
 
 // processInfo contains information about the executable mappings
@@ -173,6 +201,9 @@ func (m *Mapping) GetOnDiskFileIdentifier() util.OnDiskFileIdentifier {
 type processInfo struct {
 	// process metadata, updated on executable changes
 	meta process.Meta
+	// processContext is the resolved OTel process-context snapshot.
+	// Published under ProcessManager.mu.
+	processContext processcontext.Info
 	// executable mappings sorted by FileID and mapping start address
 	mappings []Mapping
 	// C-library Thread Specific Data information

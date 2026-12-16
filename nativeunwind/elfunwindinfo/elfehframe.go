@@ -8,7 +8,7 @@ import (
 	"debug/elf"
 	"errors"
 	"fmt"
-	"io"
+	"slices"
 	"strings"
 	"unsafe"
 
@@ -39,9 +39,9 @@ var errEmptyEntry = errors.New("FDE/CIE empty")
 // ehframeHooks interface provides hooks for filtering and debugging eh_frame parsing
 type ehframeHooks interface {
 	// fdeHook is called for each FDE. Returns false if the FDE should be filtered out.
-	fdeHook(cie *cieInfo, fde *fdeInfo) bool
+	fdeHook(cie *cieInfo, fde fdeInfo) bool
 	// deltaHook is called for each stack delta found
-	deltaHook(ip uintptr, regs *vmRegs, info sdtypes.UnwindInfo)
+	deltaHook(ip uintptr, regs vmRegs, info sdtypes.UnwindInfo)
 	// golangHook is called if .gopclntab is found to report its coverage
 	golangHook(start, end uintptr)
 }
@@ -159,7 +159,7 @@ type ehFrameHdr struct {
 
 // reader provides read access to the Exception Frame section and the virtual address base.
 type reader struct {
-	*pfbufio.Reader
+	pfbufio.Reader
 
 	machine    elf.Machine
 	debugFrame bool
@@ -622,7 +622,9 @@ func (st *state) step(r *reader) error {
 		case cfaValExpression:
 			// Not really supported, just mark the register undefined
 			st.rule(r.uleb(), regUndefined, 0)
-			r.Discard(int(r.uleb()))
+			if _, err := r.Discard(int(r.uleb())); err != nil {
+				return err
+			}
 		case cfaGNUWindowSave:
 			// No handling needed
 		case cfaGNUArgsSize:
@@ -729,7 +731,9 @@ func (r *reader) parseCIE(length int64) (*cieInfo, error) {
 		// read them so the rest of the data is aligned correctly.
 
 		// Skip the address_size and segment_selector_size fields
-		r.Discard(2)
+		if _, err := r.Discard(2); err != nil {
+			return nil, err
+		}
 	}
 
 	cie.codeAlign = r.uleb()
@@ -840,16 +844,15 @@ func processCIE(r *reader, ciePos int64, cieCache *lru.LRU[int64, *cieInfo]) (*c
 		return cie, nil
 	}
 
-	rdr := pfbufio.NewReader(r.Outer())
-	defer pfbufio.PutReader(rdr)
-
 	cr := &reader{
-		Reader:     rdr,
 		machine:    r.machine,
 		debugFrame: r.debugFrame,
 		vaddr:      r.vaddr,
 	}
-	cr.Seek(ciePos, io.SeekStart)
+	if err := r.InitSubReader(&cr.Reader, ciePos); err != nil {
+		return nil, err
+	}
+	defer cr.Release()
 	cr.SetBufferSize(256) // CIE entry is typically 20-80 bytes
 
 	length, marker, err := cr.parseLengthAndMarker()
@@ -899,7 +902,9 @@ func (r *reader) parseFDE(id, n int64, ipStart uintptr, cie *cieInfo, ee *elfExt
 		return fde, err
 	}
 	if cie.hasAugmentation {
-		r.Discard(int(r.uleb()))
+		if _, err := r.Discard(int(r.uleb())); err != nil {
+			return fde, err
+		}
 	}
 
 	// Exit early if no stack delta extraction is done
@@ -910,19 +915,17 @@ func (r *reader) parseFDE(id, n int64, ipStart uintptr, cie *cieInfo, ee *elfExt
 	st := state{cie: cie, cur: cie.initialState}
 
 	// Process the FDE opcodes
-	if !ee.hooks.fdeHook(st.cie, &fde) {
+	if !ee.hooks.fdeHook(st.cie, fde) {
 		return fde, nil
 	}
 
-	bb := sdtypes.BasicBlock{
-		Start: uint64(fde.ipStart),
-		End:   uint64(fde.ipStart + fde.ipLen),
-	}
-
+	// Collect the deltas in a buffer reused across FDEs, and store an exact-size
+	// copy in the block.
+	deltas := ee.deltas[:0]
 	if st.cie.isSignalHandler || isSignalTrampoline(ee.file, &fde) {
 		info := sdtypes.UnwindInfoSignal
-		ee.hooks.deltaHook(st.loc, &st.cur, info)
-		bb.Deltas.Add(0, info)
+		ee.hooks.deltaHook(st.loc, st.cur, info)
+		deltas.Add(0, info)
 	} else {
 		for r.Remaining() > 0 {
 			loc := st.loc
@@ -930,11 +933,16 @@ func (r *reader) parseFDE(id, n int64, ipStart uintptr, cie *cieInfo, ee *elfExt
 				return fde, err
 			}
 			info := st.cur.getUnwindInfo(ee.allowGenericRegs)
-			ee.hooks.deltaHook(fde.ipStart+loc, &st.cur, info)
-			bb.Deltas.Add(uint32(loc), info)
+			ee.hooks.deltaHook(fde.ipStart+loc, st.cur, info)
+			deltas.Add(uint32(loc), info)
 		}
 	}
-	ee.intervals.Add(bb)
+	ee.deltas = deltas
+	ee.intervals.Add(sdtypes.BasicBlock{
+		Start:  uint64(fde.ipStart),
+		End:    uint64(fde.ipStart + fde.ipLen),
+		Deltas: slices.Clone(deltas),
+	})
 
 	return fde, nil
 }
@@ -988,13 +996,12 @@ func readEhframe(ef *pfelf.File) (elfRegion, error) {
 	// Cap read-ahead to header with two pointers (don't read the search table)
 	var hdr ehFrameHdr
 	hdrLength := int64(unsafe.Sizeof(hdr) + 2*8)
-	rdr := pfbufio.NewReader(ef.Underlying(), header.offset, hdrLength)
-	defer pfbufio.PutReader(rdr)
 	r := reader{
-		Reader:  rdr,
 		machine: ef.Machine,
 		vaddr:   header.vaddr,
 	}
+	r.InitSlideView(ef.Underlying(), header.offset, hdrLength)
+	defer r.Release()
 
 	// Read and parse the header
 	if _, err := r.Read(pfunsafe.FromPointer(&hdr)); err != nil {
@@ -1032,17 +1039,15 @@ func (ee *elfExtractor) walkFDEs(ef *pfelf.File, frames elfRegion, debugFrame bo
 	}
 
 	// Walk the section, and process each CIE and FDE it contains
-	rdr := pfbufio.NewReader(ef.Underlying(), frames.offset, frames.length)
-	defer pfbufio.PutReader(rdr)
-
 	r := &reader{
-		Reader:     rdr,
 		machine:    ef.Machine,
 		debugFrame: debugFrame,
 		vaddr:      frames.vaddr,
 	}
+	defer r.Release()
+	r.InitSlideView(ef.Underlying(), frames.offset, frames.length)
 
-	for rdr.Remaining() > 0 {
+	for r.Remaining() > 0 {
 		id := r.Tell()
 		n, ciePos, err := r.parseLengthAndMarker()
 		if err != nil {

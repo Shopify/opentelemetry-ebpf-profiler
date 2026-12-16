@@ -7,31 +7,66 @@ package tracer_test
 
 import (
 	"context"
-	"math"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
 	"os"
+	"os/exec"
 	"runtime"
 	"slices"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	cebpf "github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/features"
 	"github.com/cilium/ebpf/link"
+	"github.com/elastic/go-perf"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"go.opentelemetry.io/otel/metric/noop"
 
+	"go.opentelemetry.io/ebpf-profiler/internal/log"
 	"go.opentelemetry.io/ebpf-profiler/interpreter/interpreterconfig"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/metrics"
+	"go.opentelemetry.io/ebpf-profiler/probes/heap"
+	pm "go.opentelemetry.io/ebpf-profiler/processmanager"
+	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 	"go.opentelemetry.io/ebpf-profiler/rlimit"
 	"go.opentelemetry.io/ebpf-profiler/support"
 	"go.opentelemetry.io/ebpf-profiler/tracer"
 )
 
+const (
+	pidNamespaceProfiler = "pidns-profiler"
+	pidNamespaceTarget   = "pidns-target"
+	pidNamespaceSibling  = "pidns-sibling"
+)
+
+var pidNamespaceRole = flag.String(
+	"pid-namespace-translation-role", "", "run the named PID namespace translation test role")
+
 func TestMain(m *testing.M) {
+	flag.Parse()
+	switch *pidNamespaceRole {
+	case pidNamespaceTarget, pidNamespaceSibling:
+		os.Exit(runPIDNamespaceTranslationWorkload(*pidNamespaceRole))
+	case pidNamespaceProfiler:
+		if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
+			fmt.Fprintf(os.Stderr, "make mounts private: %v\n", err)
+			os.Exit(1)
+		}
+		if err := syscall.Mount("proc", "/proc", "proc", 0, ""); err != nil {
+			fmt.Fprintf(os.Stderr, "mount profiler procfs: %v\n", err)
+			os.Exit(1)
+		}
+	}
+
 	// Initialize metrics once to avoid concurrent map access between
 	// metrics.Start() and metrics.AddSlice() called from lingering periodiccaller goroutines.
 	metrics.Start(noop.Meter{})
@@ -44,6 +79,119 @@ func (mockIntervals) MonitorInterval() time.Duration       { return 1 * time.Sec
 func (mockIntervals) TracePollInterval() time.Duration     { return 250 * time.Millisecond }
 func (mockIntervals) PIDCleanupInterval() time.Duration    { return 1 * time.Second }
 func (mockIntervals) ExecutableUnloadDelay() time.Duration { return 1 * time.Second }
+
+type perfEventTraceReporter struct {
+	wantMeta *samples.TypeMetadata
+	received chan uint64
+}
+
+func (r *perfEventTraceReporter) ReportTraceEvent(_ *libpf.Trace, meta *samples.TraceEventMeta) error {
+	if meta.ProfileType == r.wantMeta && len(meta.ContextValues) > 0 && meta.ContextValues[0] > 0 {
+		select {
+		case r.received <- meta.ContextValues[0]:
+		default:
+		}
+	}
+	return nil
+}
+
+type perfEventTrampolineProbe struct {
+	meta    *samples.TypeMetadata
+	program *cebpf.Program
+	event   *perf.Event
+}
+
+func (p *perfEventTrampolineProbe) Load(
+	_ context.Context, _ tracer.ProbeRegistrar, probeCtx *tracer.ProbeContext,
+) error {
+	var err error
+	p.program, err = probeCtx.RegisterPerfEventCollectTrampoline(p.meta)
+	return err
+}
+
+func (p *perfEventTrampolineProbe) Unload() error {
+	var errs []error
+	if p.event != nil {
+		errs = append(errs, p.event.Disable(), p.event.Close())
+		p.event = nil
+	}
+	if p.program != nil {
+		errs = append(errs, p.program.Close())
+		p.program = nil
+	}
+	return errors.Join(errs...)
+}
+
+func TestPerfEventCollectTrampoline(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root")
+	}
+	if err := features.HaveProgramType(cebpf.PerfEvent); err != nil {
+		t.Skipf("perf event BPF programs unavailable: %v", err)
+	}
+
+	probeMeta := &samples.TypeMetadata{
+		SampleTypes:  []samples.SampleType{{Type: "cpu-clock", Unit: "count"}},
+		ReportValues: true,
+		AppendValues: samples.AppendFirstContextValue,
+	}
+	rep := &perfEventTraceReporter{
+		wantMeta: probeMeta,
+		received: make(chan uint64, 1),
+	}
+	tr, err := tracer.NewTracer(t.Context(), &tracer.Config{
+		TraceReporter:      rep,
+		Intervals:          &mockIntervals{},
+		InterpretersConfig: interpreterconfig.AllInterpreters(),
+		SamplesPerSecond:   20,
+	})
+	require.NoError(t, err)
+	defer tr.Close()
+	// Unknown processes only produce PID events; the processor turns them into
+	// process mappings so that later samples yield traces.
+	tr.StartPIDEventProcessor(t.Context())
+
+	probe := &perfEventTrampolineProbe{meta: probeMeta}
+	require.NoError(t, tr.Enable(t.Context(), probe))
+	require.NotNil(t, probe.program)
+	defer func() { assert.NoError(t, probe.Unload()) }()
+
+	require.NoError(t, tr.StartMapMonitors(t.Context()))
+	// Sample the calling thread on whatever CPU runs it, so the busy loop below
+	// is guaranteed to be the sampled task (a single idle CPU would only yield
+	// pid 0 samples, which probe__generic drops).
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	attr := new(perf.Attr)
+	attr.SetSampleFreq(200)
+	require.NoError(t, perf.CPUClock.Configure(attr))
+	probe.event, err = perf.Open(attr, perf.CallingThread, perf.AnyCPU, nil)
+	if err != nil {
+		t.Skipf("software perf events unavailable: %v", err)
+	}
+	require.NoError(t, probe.event.SetBPF(uint32(probe.program.FD())))
+	require.NoError(t, probe.event.Enable())
+
+	// Keep the sampled thread busy until a trace with the probe's origin shows up.
+	// The first samples of a process only trigger process discovery.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		spinUntil := time.Now().Add(100 * time.Millisecond)
+		for x := uint64(0); time.Now().Before(spinUntil); x++ {
+			_ = x * x
+		}
+		select {
+		case <-tr.Done():
+			t.Fatal("tracer encountered an unrecoverable error")
+		case <-rep.received:
+			require.NoError(t, probe.event.Disable())
+			return
+		default:
+		}
+	}
+	t.Fatal("no trace received from perf_event collect trampoline")
+}
 
 // forceContextSwitch makes sure two Go threads are running concurrently
 // and that there will be a context switch between those two.
@@ -61,9 +209,7 @@ func forceContextSwitch() {
 	wg.Wait()
 }
 
-// runKernelFrameProbe executes a perf event on the sched/sched_switch tracepoint
-// that sends a selection of hand-crafted, predictable traces.
-func runKernelFrameProbe(t *testing.T, tr *tracer.Tracer) {
+func attachKernelFrameProbe(t *testing.T, tr *tracer.Tracer) link.Link {
 	t.Helper()
 	coll, err := support.LoadCollectionSpec()
 	require.NoError(t, err)
@@ -79,21 +225,83 @@ func runKernelFrameProbe(t *testing.T, tr *tracer.Tracer) {
 	require.NoError(t, err)
 	defer prog.Close()
 
-	ev, err := link.Tracepoint("sched", "sched_switch", prog, nil)
+	event, err := link.Tracepoint("sched", "sched_switch", prog, nil)
 	require.NoError(t, err)
+	return event
+}
+
+// runKernelFrameProbe triggers sched/sched_switch, which sends a selection of
+// hand-crafted, predictable traces.
+func runKernelFrameProbe(t *testing.T, tr *tracer.Tracer) {
+	t.Helper()
+	event := attachKernelFrameProbe(t, tr)
 	t.Logf("probe for Kernel frames installed on sched/sched_switch")
 
 	// Manually trigger the tracepoint on sched/sched_switch.
 	forceContextSwitch()
 
 	t.Logf("tracepoint sched_switch triggered")
-	err = ev.Close()
-	require.NoError(t, err)
+	require.NoError(t, event.Close())
 }
 
-type trace struct {
+// observedTrace is the trace data captured by testTraceHooks, keyed by the
+// test case ID in COMM[3].
+type observedTrace struct {
 	numKernelFrames int
-	frames          libpf.EbpfFrame
+	numUserFrames   int
+	// firstUserAddress is the raw address of the first non-kernel frame.
+	firstUserAddress libpf.AddressOrLineno
+	contextValues    []uint64
+}
+
+// testTraceHooks records traces of the integration test probe (0xAA 0xBB
+// 0xCC COMM prefix).
+type testTraceHooks struct {
+	pm.StubTraceHandlerHooks
+	traces *sync.Map // keyed by the test case ID encoded in COMM[3]
+}
+
+func (h *testTraceHooks) PostHandleTrace(ctx *pm.TraceContext, tr *libpf.Trace) {
+	comm := ctx.Comm.String()
+	if len(comm) < 4 || comm[:3] != "\xAA\xBB\xCC" {
+		return
+	}
+	observed := observedTrace{contextValues: slices.Clone(ctx.ContextValues)}
+	for _, uniqueFrame := range tr.Frames {
+		switch frame := uniqueFrame.Value(); frame.Type {
+		case libpf.KernelFrame:
+			observed.numKernelFrames++
+		default:
+			if observed.numUserFrames == 0 {
+				observed.firstUserAddress = frame.AddressOrLineno
+			}
+			observed.numUserFrames++
+		}
+	}
+	h.traces.Store(comm[3], observed)
+}
+
+type probeTrace struct {
+	comm string
+	pid  libpf.PID
+	tid  libpf.PID
+}
+
+// forwardProbeTraces forwards probe traces to the test goroutine.
+type forwardProbeTraces struct {
+	pm.StubTraceHandlerHooks
+	traces chan<- probeTrace
+}
+
+func (f *forwardProbeTraces) PostHandleTrace(ctx *pm.TraceContext, _ *libpf.Trace) {
+	comm := ctx.Comm.String()
+	if len(comm) < 4 || comm[:3] != "\xAA\xBB\xCC" {
+		return
+	}
+	select {
+	case f.traces <- probeTrace{comm: comm, pid: ctx.PID, tid: ctx.TID}:
+	default:
+	}
 }
 
 func TestTracerErrorPropagation(t *testing.T) {
@@ -110,8 +318,8 @@ func TestTracerErrorPropagation(t *testing.T) {
 		BPFVerifierLogLevel:    0,
 		ProbabilisticInterval:  100,
 		ProbabilisticThreshold: 100,
-		OffCPUThreshold:        1 * math.MaxUint32,
-		VerboseMode:            true,
+
+		VerboseMode: true,
 	})
 	require.NoError(t, err)
 	defer tr.Close()
@@ -134,8 +342,7 @@ func TestTracerErrorPropagation(t *testing.T) {
 
 	tr.GetEbpfMaps()["pid_events"] = badMap
 
-	traceChan := make(chan *libpf.EbpfTrace, 16)
-	require.NoError(t, tr.StartMapMonitors(ctx, traceChan))
+	require.NoError(t, tr.StartMapMonitors(ctx))
 	<-tr.Done()
 }
 
@@ -153,8 +360,8 @@ func TestTracerMapMonitorsError(t *testing.T) {
 		BPFVerifierLogLevel:    0,
 		ProbabilisticInterval:  100,
 		ProbabilisticThreshold: 100,
-		OffCPUThreshold:        1 * math.MaxUint32,
-		VerboseMode:            true,
+
+		VerboseMode: true,
 	})
 	require.NoError(t, err)
 	defer tr.Close()
@@ -162,13 +369,14 @@ func TestTracerMapMonitorsError(t *testing.T) {
 	// force error by removing a required map during map monitor start up
 	delete(tr.GetEbpfMaps(), "report_events")
 
-	traceChan := make(chan *libpf.EbpfTrace, 16)
-	require.Error(t, tr.StartMapMonitors(ctx, traceChan))
+	require.Error(t, tr.StartMapMonitors(ctx))
 }
 
 func TestTraceTransmissionAndParsing(t *testing.T) {
 	ctx, cancelFn := context.WithCancel(t.Context())
 	defer cancelFn()
+
+	var traces sync.Map
 
 	tr, err := tracer.NewTracer(ctx, &tracer.Config{
 		Intervals:              &mockIntervals{},
@@ -180,67 +388,55 @@ func TestTraceTransmissionAndParsing(t *testing.T) {
 		BPFVerifierLogLevel:    0,
 		ProbabilisticInterval:  100,
 		ProbabilisticThreshold: 100,
-		OffCPUThreshold:        1 * math.MaxUint32,
-		VerboseMode:            true,
+
+		VerboseMode: true,
+		SamplingTraceHooks: &testTraceHooks{
+			traces: &traces,
+		},
 	})
 	require.NoError(t, err)
 	defer tr.Close()
 
-	traceChan := make(chan *libpf.EbpfTrace, 16)
-	err = tr.StartMapMonitors(ctx, traceChan)
-	require.NoError(t, err)
+	require.NoError(t, tr.StartMapMonitors(ctx))
 
 	runKernelFrameProbe(t, tr)
 
-	traces := make(map[uint8]trace)
-	timeout := time.NewTimer(1 * time.Second)
-
-	// Wait 1 second for traces to arrive.
-Loop:
-	for {
-		select {
-		case <-timeout.C:
-			break Loop
-		case <-tr.Done():
-			t.Fatal("tracer encountered an unrecoverable error")
-		case ebpfTrace := <-traceChan:
-			comm := ebpfTrace.Comm.String()
-			require.GreaterOrEqual(t, len(comm), 4)
-			require.Equal(t, "\xAA\xBB\xCC", comm[0:3])
-			traces[comm[3]] = trace{
-				numKernelFrames: int(ebpfTrace.NumKernelFrames),
-				frames:          libpf.EbpfFrame(slices.Clone(ebpfTrace.FrameData[int(ebpfTrace.NumKernelFrames):])),
-			}
-		}
-	}
-
-	nativeFrame := libpf.NewEbpfFrame(libpf.NativeFrame, 0, 2, 21)
-	nativeFrame[1] = 1337
+	// Wait up to 1 second for both probe traces to arrive.
+	require.EventuallyWithT(t, func(ct *assert.CollectT) {
+		_, ok1 := traces.Load(uint8(1))
+		_, ok2 := traces.Load(uint8(2))
+		assert.True(ct, ok1 && ok2, "probe traces not received")
+	}, 1*time.Second, 10*time.Millisecond)
 
 	tests := map[string]struct {
 		// id identifies the trace to inspect (encoded in COMM[3]).
 		id uint8
 		// hasKernelFrames indicates if the trace should contain kernel frames.
 		hasKernelFrames bool
-		// userSpaceTrace holds a single Trace with just the user-space portion of the trace
-		// that will be verified against the returned Trace.
-		userSpaceTrace libpf.EbpfFrame
+		// contextValues are expected before the kernel-frame region in variable_data.
+		contextValues []uint64
 	}{
 		"Single Native Frame": {
-			id:             1,
-			userSpaceTrace: nativeFrame,
+			id:            1,
+			contextValues: nil,
 		},
 		"Single Native Frame with Kernel Frames": {
 			id:              2,
 			hasKernelFrames: true,
-			userSpaceTrace:  nativeFrame,
+			contextValues: []uint64{
+				0x123456789abcdef0,
+				0x2222222222222222,
+				0x3333333333333333,
+			},
 		},
 	}
 
 	for name, testcase := range tests {
 		t.Run(name, func(t *testing.T) {
-			trace, ok := traces[testcase.id]
+			raw, ok := traces.Load(testcase.id)
 			require.Truef(t, ok, "trace ID %d not received", testcase.id)
+			trace := raw.(observedTrace)
+			require.Equal(t, testcase.contextValues, trace.contextValues)
 
 			numKernelFrames := trace.numKernelFrames
 
@@ -256,36 +452,208 @@ Loop:
 			assert.Falsef(t, testcase.hasKernelFrames && numKernelFrames < 2,
 				"expected at least 2 kernel frames, but got %d", numKernelFrames)
 
-			t.Logf("Received %d framedata and %d kernel frames",
-				len(trace.frames), numKernelFrames)
-			assert.Equal(t, testcase.userSpaceTrace, trace.frames)
+			// The probe pushes a single native frame with address 21.
+			t.Logf("Received %d user frames and %d kernel frames",
+				trace.numUserFrames, numKernelFrames)
+			assert.Equal(t, 1, trace.numUserFrames)
+			assert.Equal(t, libpf.AddressOrLineno(21), trace.firstUserAddress)
 		})
 	}
 }
 
 func TestAllTracers(t *testing.T) {
 	testcases := []struct {
-		name                          string
-		enablePIDNamespaceTranslation bool
+		name string
+		mode tracer.PIDNamespaceTranslationMode
 	}{
-		{name: "host PIDs", enablePIDNamespaceTranslation: false},
-		{name: "namespace PIDs", enablePIDNamespaceTranslation: true},
+		{name: "host PIDs", mode: tracer.PIDNamespaceTranslationModeNone},
+		{name: "namespace PIDs", mode: tracer.PIDNamespaceTranslationModeAuto},
 	}
 
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
 			tr, err := tracer.NewTracer(t.Context(), &tracer.Config{
-				Intervals:               &mockIntervals{},
-				InterpretersConfig:      interpreterconfig.AllInterpreters(),
-				SamplesPerSecond:        20,
-				ProbabilisticInterval:   100,
-				ProbabilisticThreshold:  100,
-				OffCPUThreshold:         uint32(math.MaxUint32 / 100),
-				VerboseMode:             true,
-				PIDNamespaceTranslation: tc.enablePIDNamespaceTranslation,
+				Intervals:              &mockIntervals{},
+				InterpretersConfig:     interpreterconfig.AllInterpreters(),
+				SamplesPerSecond:       20,
+				ProbabilisticInterval:  100,
+				ProbabilisticThreshold: 100,
+
+				VerboseMode:                 true,
+				PIDNamespaceTranslationMode: tc.mode,
 			})
 			require.NoError(t, err)
 			defer tr.Close()
+
+			heapProbe, err := heap.New(heap.Config{})
+			require.NoError(t, err)
+			require.NoError(t, tr.Enable(t.Context(), heapProbe))
+			defer func() {
+				require.NoError(t, heapProbe.Unload())
+			}()
 		})
+	}
+}
+
+func TestPIDNamespaceTranslationRecursive(t *testing.T) {
+	if *pidNamespaceRole != pidNamespaceProfiler {
+		sibling := newPIDNamespaceCommand("-pid-namespace-translation-role=" + pidNamespaceSibling)
+		require.NoError(t, sibling.Start())
+		t.Cleanup(func() {
+			_ = sibling.Process.Kill()
+			_ = sibling.Wait()
+		})
+
+		profiler := newPIDNamespaceCommand(
+			"-test.run=^TestPIDNamespaceTranslationRecursive$",
+			"-pid-namespace-translation-role="+pidNamespaceProfiler,
+		)
+		profiler.SysProcAttr.Cloneflags |= syscall.CLONE_NEWNS
+		output, err := profiler.CombinedOutput()
+		require.NoErrorf(t, err, "profiler subprocess failed: %s", output)
+		return
+	}
+	require.Equal(t, 1, os.Getpid(), "profiler must run as PID 1 in its namespace")
+	selfPIDNamespace, err := os.Readlink("/proc/self/ns/pid")
+	require.NoError(t, err)
+	procPIDNamespace, err := os.Readlink("/proc/1/ns/pid")
+	require.NoError(t, err)
+	require.Equal(t, selfPIDNamespace, procPIDNamespace, "procfs must represent the profiler namespace")
+
+	_, btfErr := os.Stat("/sys/kernel/btf/vmlinux")
+	traceCh := make(chan probeTrace, 1024)
+
+	tr, err := tracer.NewTracer(t.Context(), &tracer.Config{
+		Intervals:                   &mockIntervals{},
+		InterpretersConfig:          interpreterconfig.AllInterpreters(),
+		SamplesPerSecond:            20,
+		ProbabilisticInterval:       100,
+		ProbabilisticThreshold:      100,
+		PIDNamespaceTranslationMode: tracer.PIDNamespaceTranslationModeRecursive,
+		SamplingTraceHooks:          &forwardProbeTraces{traces: traceCh},
+	})
+	if os.IsNotExist(btfErr) {
+		require.ErrorContains(t, err, "recursive PID namespace translation requires readable kernel BTF")
+		return
+	}
+	require.NoError(t, btfErr)
+	require.NoError(t, err)
+	defer tr.Close()
+
+	require.NoError(t, tr.StartMapMonitors(t.Context()))
+
+	event := attachKernelFrameProbe(t, tr)
+	defer event.Close()
+
+	cmd := newPIDNamespaceCommand("-pid-namespace-translation-role=" + pidNamespaceTarget)
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+
+	targetPID := libpf.PID(cmd.Process.Pid)
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-timer.C:
+			t.Fatalf("no trace received for descendant namespace PID %d", targetPID)
+		case <-tr.Done():
+			t.Fatal("tracer encountered an unrecoverable error")
+		case pt := <-traceCh:
+			if pt.comm[4:] == pidNamespaceSibling[4:] {
+				t.Fatal("received trace from sibling PID namespace")
+			}
+			if pt.comm[4:] != pidNamespaceTarget[4:] ||
+				pt.pid != targetPID || pt.tid == targetPID {
+				continue
+			}
+			_, err := os.Stat(fmt.Sprintf("/proc/%d/task/%d", pt.pid, pt.tid))
+			require.NoError(t, err, "translated TID does not belong to the target process")
+			return
+		}
+	}
+}
+
+func newPIDNamespaceCommand(args ...string) *exec.Cmd {
+	cmd := exec.Command(os.Args[0], args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWPID}
+	return cmd
+}
+
+func runPIDNamespaceTranslationWorkload(comm string) int {
+	if os.Getpid() != 1 {
+		fmt.Fprintf(os.Stderr, "PID namespace child has PID %d, want 1\n", os.Getpid())
+		return 1
+	}
+
+	runtime.GOMAXPROCS(2)
+	duration := 15 * time.Second
+	deadline := time.Now().Add(duration)
+	errs := make(chan error, 2)
+	// Burn CPU in bursts for context switches, but leave idle gaps so the
+	// vCPUs stay responsive under QEMU TCG. Like the golabels pprof workload.
+	const busyInterval = 50 * time.Millisecond
+	const idleInterval = 250 * time.Millisecond
+	run := func() {
+		runtime.LockOSThread()
+		if err := os.WriteFile("/proc/thread-self/comm", []byte(comm), 0o644); err != nil {
+			errs <- err
+			return
+		}
+		for time.Now().Before(deadline) {
+			for start := time.Now(); time.Since(start) < busyInterval; {
+				runtime.Gosched()
+			}
+			if time.Now().Before(deadline) {
+				time.Sleep(idleInterval)
+			}
+		}
+		errs <- nil
+	}
+	go run()
+	go run()
+	for range 2 {
+		if err := <-errs; err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+	}
+	return 0
+}
+
+// BenchmarkNewTracer measures the cost of the whole tracer startup path,
+// which is dominated by loading eBPF maps and programs into the kernel.
+//
+// Run with:
+//
+//	sudo go test -tags integration -run='^$' -bench=BenchmarkNewTracer \
+//	    -benchtime=5x -count=10 ./tracer/
+func BenchmarkNewTracer(b *testing.B) {
+	// Keep the benchmark output parseable by benchstat.
+	log.SetLevel(slog.LevelError)
+	b.Cleanup(func() { log.SetLevel(slog.LevelInfo) })
+
+	ctx := b.Context()
+
+	for b.Loop() {
+		tr, err := tracer.NewTracer(ctx, &tracer.Config{
+			Intervals:              &mockIntervals{},
+			InterpretersConfig:     interpreterconfig.AllInterpreters(),
+			FilterErrorFrames:      false,
+			SamplesPerSecond:       20,
+			MapScaleFactor:         0,
+			KernelVersionCheck:     true,
+			BPFVerifierLogLevel:    0,
+			ProbabilisticInterval:  100,
+			ProbabilisticThreshold: 100,
+		})
+		require.NoError(b, err)
+
+		b.StopTimer()
+		tr.Close()
+		b.StartTimer()
 	}
 }

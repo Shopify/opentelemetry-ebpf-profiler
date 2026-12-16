@@ -6,28 +6,28 @@ package periodiccaller // import "go.opentelemetry.io/ebpf-profiler/periodiccall
 
 import (
 	"context"
+	"sync"
 	"time"
-
-	"go.opentelemetry.io/ebpf-profiler/libpf"
 )
 
 // Start starts a timer that calls <callback> every <interval> until the <ctx> is canceled.
-func Start(ctx context.Context, interval time.Duration, callback func()) func() {
-	ticker := time.NewTicker(interval)
-	go func() {
-		defer ticker.Stop()
+func Start(ctx context.Context, interval time.Duration, callback func()) {
+	go loop(ctx, interval, nil, alwaysContinue(callback))
+}
 
-		for {
-			select {
-			case <-ticker.C:
-				callback()
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
+// StartTracked starts a timer that calls <callback> every <interval> until the <ctx> is
+// canceled, tracking the goroutine on <wg> for deterministic teardown. wg.Done runs after
+// any in-flight callback returned.
+func StartTracked(ctx context.Context, wg *sync.WaitGroup, interval time.Duration,
+	callback func()) {
+	wg.Go(func() { loop(ctx, interval, nil, alwaysContinue(callback)) })
+}
 
-	return ticker.Stop
+func alwaysContinue(callback func()) CallbackFunc {
+	return func(bool) bool {
+		callback()
+		return true
+	}
 }
 
 // CallbackFunc is a function that can be triggered periodically or manually.
@@ -36,53 +36,32 @@ func Start(ctx context.Context, interval time.Duration, callback func()) func() 
 // should continue (true) or stop (false).
 type CallbackFunc func(manualTrigger bool) bool
 
-// StartWithManualTrigger starts a timer goroutine that calls <callback> every
-// <interval> until the <ctx> is canceled or <callback> returns false.
-// The 'trigger' channel can be used to trigger callback immediately.
-func StartWithManualTrigger(ctx context.Context, interval time.Duration,
-	trigger chan bool, callback CallbackFunc) func() {
-	ticker := time.NewTicker(interval)
-	go func() {
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ticker.C:
-				if ret := callback(false); !ret {
-					return
-				}
-			case <-trigger:
-				if ret := callback(true); !ret {
-					return
-				}
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-
-	return ticker.Stop
+// StartWithManualTriggerTracked starts a timer goroutine, tracked on <wg>, that calls
+// <callback> every <interval> or on <trigger> until <ctx> is canceled or <callback>
+// returns false. wg.Done runs after any in-flight callback returned.
+func StartWithManualTriggerTracked(ctx context.Context, wg *sync.WaitGroup,
+	interval time.Duration, trigger chan bool, callback CallbackFunc) {
+	wg.Go(func() { loop(ctx, interval, trigger, callback) })
 }
 
-// StartWithJitter starts a timer that calls <callback> every <baseDuration+jitter>
-// until the <ctx> is canceled. <jitter>, [0..1], is used to add +/- jitter
-// to <baseDuration> at every iteration of the timer.
-func StartWithJitter(ctx context.Context, baseDuration time.Duration, jitter float64,
-	callback func()) func() {
-	ticker := time.NewTicker(libpf.AddJitter(baseDuration, jitter))
-	go func() {
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ticker.C:
-				callback()
-			case <-ctx.Done():
+// loop calls <callback> every <interval> or on <trigger> until <ctx> is canceled or
+// <callback> returns false. A nil trigger never fires.
+func loop(ctx context.Context, interval time.Duration, trigger chan bool,
+	callback CallbackFunc) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if !callback(false) {
 				return
 			}
-			ticker.Reset(libpf.AddJitter(baseDuration, jitter))
+		case <-trigger:
+			if !callback(true) {
+				return
+			}
+		case <-ctx.Done():
+			return
 		}
-	}()
-
-	return ticker.Stop
+	}
 }
