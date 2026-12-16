@@ -112,17 +112,21 @@ func (r *Reader) InitFromView(source libpf.ViewAtReader, start, maxLen int64) {
 	r.dropBuf()
 	r.init(source, start, maxLen)
 
-	if maxLen > 0 && maxLen <= int64(math.MaxInt) {
-		view, h, err := source.PinAt(start, int(maxLen))
-		if err == nil && view != nil {
+	size := r.limit - r.start
+	if size > 0 && size <= int64(math.MaxInt) {
+		view, h, err := source.PinAt(r.start, int(size))
+		if err == nil && len(view) >= int(size) {
 			r.zeroCopy = true
-			r.buf = view[:maxLen]
+			r.buf = view[:size]
 			r.pos = 0
-			r.nbuf = int(maxLen)
-			r.nlim = int(maxLen)
-			r.off = start + maxLen
+			r.nbuf = int(size)
+			r.nlim = int(size)
+			r.off = r.limit
 			r.pinnedPin = h
 			return
+		}
+		if h != 0 {
+			source.Unpin(h)
 		}
 	}
 	if r.buf == nil {
@@ -189,16 +193,28 @@ func (r *Reader) InitSubReader(sub *Reader, offset int64) error {
 	return nil
 }
 
-// init sets the reader source and area bounds.
+// init sets the reader source and area bounds. Negative start or non-positive
+// maxLen produces an empty reader; start+maxLen is clamped to math.MaxInt64.
 func (r *Reader) init(source libpf.ViewAtReader, start, maxLen int64) {
 	r.source = source
-	r.start = start
-	r.off = start
-	r.limit = start + maxLen
+	if start < 0 || maxLen <= 0 {
+		r.start = 0
+		r.off = 0
+		r.limit = 0
+	} else {
+		r.start = start
+		r.off = start
+		if maxLen > math.MaxInt64-start {
+			r.limit = math.MaxInt64
+		} else {
+			r.limit = start + maxLen
+		}
+	}
 	r.slimit = r.limit
 	r.bufSize = maxBufferSize
 	r.slideView = false
 	r.pinnedPin = 0
+	r.sectionEnds = r.sectionEnds[:0]
 }
 
 // SetBufferSize configures the read-ahead buffer size.
@@ -221,10 +237,10 @@ func (r *Reader) Seek(offset int64, whence int) (int64, error) {
 	default:
 		return 0, errWhence
 	case io.SeekStart:
+		if offset < 0 || offset > math.MaxInt64-r.start {
+			return 0, errOffset
+		}
 		offset += r.start
-	}
-	if offset < r.start {
-		return 0, errOffset
 	}
 
 	// A target within the buffered data (before 'nlim') only moves the
@@ -247,7 +263,15 @@ func (r *Reader) Tell() int64 {
 
 // updateBufferLimit updates the 'nlim' field after 'nbuf', 'off' or 'slimit' change.
 func (r *Reader) updateBufferLimit() {
-	r.nlim = r.nbuf - int(max(0, r.off-r.slimit))
+	if r.off > r.slimit {
+		if over := r.off - r.slimit; over >= int64(r.nbuf) {
+			r.nlim = 0
+		} else {
+			r.nlim = r.nbuf - int(over)
+		}
+	} else {
+		r.nlim = r.nbuf
+	}
 }
 
 // fill populates the internal array from the source.
@@ -265,7 +289,10 @@ func (r *Reader) fill() error {
 	// loaded in a borrowed view.
 	if preserve == 0 && r.slideView {
 		view, h, err := r.source.PinAt(r.off, 1)
-		if err == nil && view != nil {
+		if err == nil && len(view) > 0 {
+			if rem := r.limit - r.off; int64(len(view)) > rem {
+				view = view[:rem]
+			}
 			r.dropBuf()
 			r.zeroCopy = true
 			r.buf = view
@@ -276,17 +303,21 @@ func (r *Reader) fill() error {
 			r.pinnedPin = h
 			return nil
 		}
+		if h != 0 {
+			r.source.Unpin(h)
+		}
+	}
+
+	// The callers of fill() must limit their reads so that the unconsumed
+	// bytes leave room to read into the owned buffer; refuse to serve a fill
+	// that would overrun it.
+	if preserve >= maxBufferSize {
+		return ErrBufferTooSmall
 	}
 
 	if r.zeroCopy {
 		// The borrowed view must never be written to: move any unconsumed
-		// bytes into an owned buffer, and continue from there. The callers
-		// of fill() must limit their reads so that the unconsumed bytes
-		// leave room to read into the owned buffer; refuse to serve a fill
-		// that would overrun it.
-		if preserve >= maxBufferSize {
-			return ErrBufferTooSmall
-		}
+		// bytes into an owned buffer, and continue from there.
 		owned := libpf.GetBuffer(maxBufferSize)
 		copy(owned[:preserve], r.buf[r.pos:r.nbuf])
 		r.dropBuf()
@@ -305,6 +336,9 @@ func (r *Reader) fill() error {
 	// buffered data beyond a single read-ahead chunk, regardless of how
 	// small the borrowed view was.
 	toRead := min(int64(r.bufSize), int64(maxBufferSize-preserve), r.limit-r.off)
+	if toRead <= 0 {
+		return io.EOF
+	}
 
 	n, err := r.source.ReadAt(r.buf[preserve:preserve+int(toRead)], r.off)
 	r.nbuf = n + preserve

@@ -62,6 +62,11 @@ const (
 
 	// notYetProcessed is an internal placeholder to mark not yet parsed data.
 	notYetProcessed = "\x01"
+
+	// maxHashChainLen bounds the number of entries traversed in a single
+	// DT_GNU_HASH or DT_HASH bucket chain to guard against cyclic or
+	// degenerate hash tables in crafted ELF files.
+	maxHashChainLen = 1 << 16
 )
 
 // List of public errors.
@@ -89,6 +94,9 @@ var (
 
 	// errNotProcessed is an internal placeholder to mark not yet parsed data.
 	errNotProcessed = errors.New("not yet processed")
+
+	errCorruptGNUHash  = errors.New("DT_GNU_HASH corrupt")
+	errCorruptSysvHash = errors.New("DT_HASH corrupt")
 
 	// strNotProcessed is an internal placeholder to mark not yet parsed data.
 	strNotProcessed = libpf.Intern(notYetProcessed)
@@ -133,14 +141,16 @@ type File struct {
 
 	// gnuHash contains the DT_GNU_HASH header address and data
 	gnuHash struct {
-		addr   int64
-		header gnuHashHeader
+		addr    int64
+		header  gnuHashHeader
+		corrupt bool
 	}
 
 	// sysvHash contains the DT_HASH (SYS-V hash) header address and data
 	sysvHash struct {
-		addr   int64
-		header sysvHashHeader
+		addr    int64
+		header  sysvHashHeader
+		corrupt bool
 	}
 
 	// stringsAddr is the virtual address for string table from the Dynamic section
@@ -508,6 +518,9 @@ func newFile(r io.ReaderAt, closer io.Closer,
 		}
 		switch p.Type {
 		case elf.PT_DYNAMIC:
+			if !validFileRange(p.Off, p.Filesz) {
+				continue
+			}
 			rdr := pfbufio.Reader{}
 			rdr.InitFromView(f.elfReader, int64(p.Off), int64(p.Filesz))
 
@@ -566,6 +579,12 @@ func getString(section []byte, start int) (string, bool) {
 		return "", false
 	}
 	return string(section[start : start+slen]), true
+}
+
+// validFileRange reports whether [off, off+size) fits within non-negative
+// int64 file offsets without overflowing.
+func validFileRange(off, size uint64) bool {
+	return off <= math.MaxInt64 && size <= math.MaxInt64-off
 }
 
 // NoOpCloser is a no-op io.Closer which is returned from Take() when
@@ -701,7 +720,7 @@ func (f *File) ProgByType(t elf.ProgType) *Prog {
 func (f *File) ProgByVirtualAddress(addr uint64) *Prog {
 	// Search for the Program header that contains the start address.
 	for _, ph := range f.loadData {
-		if addr >= ph.Vaddr && addr < ph.Vaddr+ph.Memsz {
+		if addr >= ph.Vaddr && addr-ph.Vaddr < ph.Memsz {
 			return ph
 		}
 	}
@@ -769,7 +788,7 @@ func (f *File) VisitNotes(visitor func(uint64, []byte) bool) error {
 
 	for i := range f.Progs {
 		notes := &f.Progs[i]
-		if notes.Type != elf.PT_NOTE {
+		if notes.Type != elf.PT_NOTE || !validFileRange(notes.Off, notes.Filesz) {
 			continue
 		}
 
@@ -810,7 +829,8 @@ func (f *File) VisitNoteSections(names []string, visitor func(uint64, []byte) bo
 	for i := range f.Sections {
 		section := &f.Sections[i]
 		if section.Type != elf.SHT_NOTE || section.Size == 0 ||
-			!slices.Contains(names, section.Name) {
+			!slices.Contains(names, section.Name) ||
+			!validFileRange(section.Offset, section.Size) {
 			continue
 		}
 		visited = true
@@ -1000,6 +1020,10 @@ func (f *File) visitRelocationsForSection(visitor func(ElfReloc, string, RelocTy
 	strtabSection := &f.Sections[symtabSection.Link]
 	strtabEnd := int64(strtabSection.Offset + strtabSection.FileSize)
 
+	if !validFileRange(relaSection.Offset, relaSection.Size) {
+		return false, errors.New("relocation section range out of bounds")
+	}
+
 	rdr := pfbufio.Reader{}
 	rdr.InitFromView(f.elfReader, int64(relaSection.Offset), int64(relaSection.Size))
 	defer rdr.Release()
@@ -1050,6 +1074,9 @@ func (f *File) GetDebugLink() (linkName string, crc int32, err error) {
 	s := f.Section(".gnu_debuglink")
 	if s == nil {
 		return "", 0, ErrNoDebugLink
+	}
+	if !validFileRange(s.Offset, s.Size) {
+		return "", 0, errors.New("unable to read debug link: section range out of bounds")
 	}
 
 	rdr := pfbufio.Reader{}
@@ -1121,6 +1148,9 @@ func (ph *Prog) ReadAt(p []byte, off int64) (n int, err error) {
 
 	// First load as much as possible from the disk
 	if uint64(off) < ph.Filesz {
+		if ph.Off > math.MaxInt64 || uint64(off) > math.MaxInt64-ph.Off {
+			return 0, io.EOF
+		}
 		end := len(p)
 		if rem := ph.Filesz - uint64(off); uint64(end) > rem {
 			end = int(rem)
@@ -1174,6 +1204,9 @@ func (ph *Prog) Data(maxSize uint) ([]byte, error) {
 // ReadAt implements the io.ReaderAt interface
 func (sh *Section) ReadAt(p []byte, off int64) (n int, err error) {
 	if off < 0 || uint64(off) >= sh.FileSize {
+		return 0, io.EOF
+	}
+	if sh.Offset > math.MaxInt64 || uint64(off) > math.MaxInt64-sh.Offset {
 		return 0, io.EOF
 	}
 	truncated := false
@@ -1280,97 +1313,193 @@ func calcSysvHash(s libpf.SymbolName) uint32 {
 // LookupSymbol searches for a given symbol in the ELF
 func (f *File) LookupSymbol(symbol libpf.SymbolName) (*libpf.Symbol, error) {
 	if f.gnuHash.addr != 0 {
-		// Standard DT_GNU_HASH lookup code follows. Please check the DT_GNU_HASH
-		// blog link (on top of this file) for details how this works.
-		hdr := &f.gnuHash.header
-		if hdr.numBuckets == 0 {
-			if _, err := f.ReadAt(pfunsafe.FromPointer(hdr), f.gnuHash.addr); err != nil {
-				return nil, err
-			}
-			if hdr.numBuckets == 0 || hdr.bloomSize == 0 {
-				return nil, errors.New("DT_GNU_HASH corrupt")
-			}
-		}
-		ptrSize := int64(unsafe.Sizeof(uint(0)))
-		ptrSizeBits := uint32(8 * ptrSize)
+		return f.lookupGNUHash(symbol)
+	}
+	if f.sysvHash.addr != 0 {
+		return f.lookupSysvHash(symbol)
+	}
+	return nil, ErrNoSymbolHash
+}
 
-		// First check the Bloom filter if the symbol exists in the hash table or not.
-		var bloom uint
-		h := calcGNUHash(symbol)
-		offs := f.gnuHash.addr + int64(unsafe.Sizeof(gnuHashHeader{}))
-		if _, err := f.ReadAt(pfunsafe.FromPointer(&bloom), offs+
-			ptrSize*int64((h/ptrSizeBits)%hdr.bloomSize)); err != nil {
+// hashSegment returns the PT_LOAD segment containing addr, addr's offset within
+// it, and the file-backed byte limit of that segment, verifying that at least
+// headerSize bytes are file-backed (never walking zero-filled memory past Filesz).
+func (f *File) hashSegment(
+	addr int64,
+	headerSize uint64,
+	corruptErr error,
+) (ph *Prog, baseSegOff, fileBacked uint64, err error) {
+	vaddr := uint64(addr)
+	ph = f.ProgByVirtualAddress(vaddr)
+	if ph == nil {
+		return nil, 0, 0, fmt.Errorf("no matching segment for 0x%x", vaddr)
+	}
+	fileBacked = min(ph.Filesz, math.MaxInt64)
+	baseSegOff = vaddr - ph.Vaddr
+	if baseSegOff > fileBacked || fileBacked-baseSegOff < headerSize {
+		return nil, 0, 0, corruptErr
+	}
+	return ph, baseSegOff, fileBacked, nil
+}
+
+func (f *File) lookupGNUHash(symbol libpf.SymbolName) (*libpf.Symbol, error) {
+	// Standard DT_GNU_HASH lookup code follows. Please check the DT_GNU_HASH
+	// blog link (on top of this file) for details how this works.
+	if f.gnuHash.corrupt {
+		return nil, errCorruptGNUHash
+	}
+	ph, baseSegOff, fileBacked, err := f.hashSegment(
+		f.gnuHash.addr, uint64(unsafe.Sizeof(gnuHashHeader{})), errCorruptGNUHash,
+	)
+	if err != nil {
+		if errors.Is(err, errCorruptGNUHash) {
+			f.gnuHash.corrupt = true
+		}
+		return nil, err
+	}
+
+	hdr := f.gnuHash.header
+	if hdr.numBuckets == 0 || hdr.bloomSize == 0 {
+		if _, err := ph.ReadAt(pfunsafe.FromPointer(&hdr), int64(baseSegOff)); err != nil {
 			return nil, err
 		}
-		mask := uint(1)<<(h%ptrSizeBits) |
-			uint(1)<<((h>>hdr.bloomShift)%ptrSizeBits)
-		if bloom&mask != mask {
-			return nil, libpf.ErrSymbolNotFound
+		if hdr.numBuckets == 0 || hdr.bloomSize == 0 {
+			f.gnuHash.corrupt = true
+			return nil, errCorruptGNUHash
 		}
+		f.gnuHash.header = hdr
+	}
 
-		// Read the initial symbol index to start looking from
-		offs += int64(hdr.bloomSize) * int64(unsafe.Sizeof(bloom))
-		var i uint32
-		if _, err := f.ReadAt(pfunsafe.FromPointer(&i),
-			offs+4*int64(h%hdr.numBuckets)); err != nil {
+	ptrSize := uint64(unsafe.Sizeof(uint(0)))
+	ptrSizeBits := uint32(8 * ptrSize)
+
+	bloomSegOff := baseSegOff + uint64(unsafe.Sizeof(gnuHashHeader{}))
+	bloomBytes := uint64(hdr.bloomSize) * ptrSize
+	if bloomBytes > fileBacked-bloomSegOff {
+		f.gnuHash.corrupt = true
+		return nil, errCorruptGNUHash
+	}
+	bucketsSegOff := bloomSegOff + bloomBytes
+	bucketsBytes := 4 * uint64(hdr.numBuckets)
+	if bucketsBytes > fileBacked-bucketsSegOff {
+		f.gnuHash.corrupt = true
+		return nil, errCorruptGNUHash
+	}
+	chainsSegOff := bucketsSegOff + bucketsBytes
+
+	// First check the Bloom filter if the symbol exists in the hash table or not.
+	var bloom uint
+	h := calcGNUHash(symbol)
+	bloomWordOff := bloomSegOff + ptrSize*uint64((h/ptrSizeBits)%hdr.bloomSize)
+	if _, err := ph.ReadAt(pfunsafe.FromPointer(&bloom), int64(bloomWordOff)); err != nil {
+		return nil, err
+	}
+	mask := uint(1)<<(h%ptrSizeBits) |
+		uint(1)<<((h>>hdr.bloomShift)%ptrSizeBits)
+	if bloom&mask != mask {
+		return nil, libpf.ErrSymbolNotFound
+	}
+
+	// Read the initial symbol index to start looking from
+	var i uint32
+	bucketOff := bucketsSegOff + 4*uint64(h%hdr.numBuckets)
+	if _, err := ph.ReadAt(pfunsafe.FromPointer(&i), int64(bucketOff)); err != nil {
+		return nil, err
+	}
+	if i == 0 {
+		return nil, libpf.ErrSymbolNotFound
+	}
+	if i < hdr.symbolOffset {
+		return nil, errCorruptGNUHash
+	}
+
+	// Search the hash bucket within file-backed segment bounds.
+	chainIdx := uint64(i - hdr.symbolOffset)
+	if chainIdx > (fileBacked-chainsSegOff)/4 {
+		return nil, errCorruptGNUHash
+	}
+	chainOff := chainsSegOff + 4*chainIdx
+	maxSteps := min((fileBacked-chainOff)/4, maxHashChainLen)
+	h |= 1
+	for range maxSteps {
+		var h2 uint32
+		if _, err := ph.ReadAt(pfunsafe.FromPointer(&h2), int64(chainOff)); err != nil {
 			return nil, err
 		}
-		if i == 0 {
-			return nil, libpf.ErrSymbolNotFound
-		}
-
-		// Search the hash bucket
-		offs += 4*int64(hdr.numBuckets) + 4*int64(i-hdr.symbolOffset)
-		h |= 1
-		for {
-			var h2 uint32
-			if _, err := f.ReadAt(pfunsafe.FromPointer(&h2), offs); err != nil {
-				return nil, err
-			}
-			// Do a full match of the symbol if the symbol hash matches
-			if h == h2|1 {
-				if s, ok := f.readAndMatchSymbol(i, symbol); ok {
-					return &s, nil
-				}
-			}
-			// Was this last entry in the bucket?
-			if h2&1 != 0 {
-				break
-			}
-			offs += 4
-			i++
-		}
-	} else if f.sysvHash.addr != 0 {
-		// Normal ELF symbol lookup. Refer to ELF spec, part 2 "Hash Table" (2-19)
-		hdr := &f.sysvHash.header
-		if hdr.numBuckets == 0 {
-			if _, err := f.ReadAt(pfunsafe.FromPointer(hdr), f.sysvHash.addr); err != nil {
-				return nil, err
-			}
-			if hdr.numBuckets == 0 {
-				return nil, errors.New("DT_HASH corrupt")
-			}
-		}
-		var i uint32
-		offs := f.sysvHash.addr + int64(unsafe.Sizeof(*hdr))
-		h := calcSysvHash(symbol)
-		bucket := int64(h % hdr.numBuckets)
-		if _, err := f.ReadAt(pfunsafe.FromPointer(&i), offs+4*bucket); err != nil {
-			return nil, err
-		}
-		offs += 4 * int64(hdr.numBuckets)
-		for i != 0 && i < hdr.numSymbols {
+		// Do a full match of the symbol if the symbol hash matches
+		if h == h2|1 {
 			if s, ok := f.readAndMatchSymbol(i, symbol); ok {
 				return &s, nil
 			}
-			if _, err := f.ReadAt(pfunsafe.FromPointer(&i), offs+4*int64(i)); err != nil {
-				return nil, err
-			}
 		}
-	} else {
-		return nil, ErrNoSymbolHash
+		// Was this last entry in the bucket?
+		if h2&1 != 0 {
+			return nil, libpf.ErrSymbolNotFound
+		}
+		if i == math.MaxUint32 {
+			return nil, errCorruptGNUHash
+		}
+		chainOff += 4
+		i++
+	}
+	return nil, errCorruptGNUHash
+}
+
+func (f *File) lookupSysvHash(symbol libpf.SymbolName) (*libpf.Symbol, error) {
+	// Normal ELF symbol lookup. Refer to ELF spec, part 2 "Hash Table" (2-19)
+	if f.sysvHash.corrupt {
+		return nil, errCorruptSysvHash
+	}
+	ph, baseSegOff, fileBacked, err := f.hashSegment(
+		f.sysvHash.addr, uint64(unsafe.Sizeof(sysvHashHeader{})), errCorruptSysvHash,
+	)
+	if err != nil {
+		if errors.Is(err, errCorruptSysvHash) {
+			f.sysvHash.corrupt = true
+		}
+		return nil, err
 	}
 
+	hdr := f.sysvHash.header
+	if hdr.numBuckets == 0 {
+		if _, err := ph.ReadAt(pfunsafe.FromPointer(&hdr), int64(baseSegOff)); err != nil {
+			return nil, err
+		}
+		if hdr.numBuckets == 0 {
+			f.sysvHash.corrupt = true
+			return nil, errCorruptSysvHash
+		}
+		f.sysvHash.header = hdr
+	}
+
+	bucketsSegOff := baseSegOff + uint64(unsafe.Sizeof(sysvHashHeader{}))
+	bucketsBytes := 4 * uint64(hdr.numBuckets)
+	if bucketsBytes > fileBacked-bucketsSegOff {
+		f.sysvHash.corrupt = true
+		return nil, errCorruptSysvHash
+	}
+	chainsSegOff := bucketsSegOff + bucketsBytes
+	maxChains := (fileBacked - chainsSegOff) / 4
+
+	var i uint32
+	h := calcSysvHash(symbol)
+	bucketOff := bucketsSegOff + 4*uint64(h%hdr.numBuckets)
+	if _, err := ph.ReadAt(pfunsafe.FromPointer(&i), int64(bucketOff)); err != nil {
+		return nil, err
+	}
+
+	maxSteps := min(uint64(hdr.numSymbols), maxChains, maxHashChainLen)
+	for steps := uint64(0); i != 0 && i < hdr.numSymbols; steps++ {
+		if steps >= maxSteps || uint64(i) >= maxChains {
+			return nil, errCorruptSysvHash
+		}
+		if s, ok := f.readAndMatchSymbol(i, symbol); ok {
+			return &s, nil
+		}
+		if _, err := ph.ReadAt(pfunsafe.FromPointer(&i), int64(chainsSegOff+4*uint64(i))); err != nil {
+			return nil, err
+		}
+	}
 	return nil, libpf.ErrSymbolNotFound
 }
 
@@ -1395,6 +1524,10 @@ func (f *File) visitSymbolTable(name string, visitor func(libpf.Symbol) bool) er
 	}
 	strtab := f.Sections[symTab.Link]
 	strtabEnd := int64(strtab.Offset + strtab.FileSize)
+
+	if !validFileRange(symTab.Offset, symTab.Size) {
+		return fmt.Errorf("symbol table %v range out of bounds", name)
+	}
 
 	rdr := pfbufio.Reader{}
 	rdr.InitFromView(f.elfReader, int64(symTab.Offset), int64(symTab.Size))
@@ -1517,28 +1650,28 @@ func (f *File) parseGoBuildinfo() error {
 	}
 	f.golangVersion = libpf.NullString
 
-	var off, sz int64
+	var off, sz uint64
 	if s := f.Section(".go.buildinfo"); s != nil {
-		off = int64(s.Offset)
-		sz = int64(s.Size)
+		off = s.Offset
+		sz = s.Size
 	} else {
 		if !f.IsGolang() {
 			return nil
 		}
 		for _, p := range f.Progs {
 			if p.Type == elf.PT_LOAD && p.Flags&(elf.PF_X|elf.PF_W) == elf.PF_W {
-				off = int64(p.Off)
-				sz = int64(p.Filesz)
+				off = p.Off
+				sz = p.Filesz
 				break
 			}
 		}
 	}
-	if sz == 0 {
+	if sz == 0 || !validFileRange(off, sz) {
 		return errNoGoBuildinfo
 	}
 
 	rdr := pfbufio.Reader{}
-	rdr.InitFromView(f.Underlying(), off, sz)
+	rdr.InitFromView(f.Underlying(), int64(off), int64(sz))
 	defer rdr.Release()
 
 	for {

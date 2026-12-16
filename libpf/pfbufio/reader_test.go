@@ -6,6 +6,7 @@ package pfbufio // import "go.opentelemetry.io/ebpf-profiler/libpf/pfbufio"
 import (
 	"bytes"
 	"io"
+	"math"
 	"slices"
 	"testing"
 
@@ -926,4 +927,108 @@ func TestReader_ShortSlideViewAtPageBoundary(t *testing.T) {
 	out, err := r.ReadN(48)
 	require.NoError(t, err)
 	require.Equal(t, data[8160:8208], out)
+}
+
+func TestReader_InvalidAndOverflowBounds(t *testing.T) {
+	data := []byte("0123456789abcdef0123456789abcdef")
+	sources := map[string]libpf.ViewAtReader{
+		"BytesView": libpf.NewBytesView(data),
+	}
+	cached, err := readatbuf.New(bytes.NewReader(data), 16, 4)
+	require.NoError(t, err)
+	sources["ReadAtBuf"] = cached
+
+	// Two negative int64 values whose sum wraps around to a positive int64
+	// (e.g. untrusted uint64 >= 2^63 converted to int64).
+	wrapStart := int64(-1 << 62)         // int64(0xC000000000000000)
+	wrapLen := int64(math.MinInt64) + 16 // int64(0x8000000000000010)
+
+	emptyCases := []struct {
+		name   string
+		start  int64
+		maxLen int64
+	}{
+		{"NegativeStart", -1, 16},
+		{"MinInt64Start", math.MinInt64, 16},
+		{"NegativeMaxLen", 0, -16},
+		{"MinInt64MaxLen", 0, math.MinInt64},
+		{"ZeroMaxLen", 4, 0},
+		{"BothNegativeWrappingPositive", wrapStart, wrapLen},
+	}
+
+	inits := []struct {
+		name string
+		fn   func(r *Reader, src libpf.ViewAtReader, start, maxLen int64)
+	}{
+		{"Init", func(r *Reader, src libpf.ViewAtReader, start, maxLen int64) {
+			r.Init(src, start, maxLen)
+		}},
+		{"InitFromView", func(r *Reader, src libpf.ViewAtReader, start, maxLen int64) {
+			r.InitFromView(src, start, maxLen)
+		}},
+		{"InitSlideView", func(r *Reader, src libpf.ViewAtReader, start, maxLen int64) {
+			r.InitSlideView(src, start, maxLen)
+		}},
+	}
+
+	for srcName, src := range sources {
+		for _, initMode := range inits {
+			for _, tc := range emptyCases {
+				t.Run(srcName+"/"+initMode.name+"/"+tc.name, func(t *testing.T) {
+					r := Reader{}
+					initMode.fn(&r, src, tc.start, tc.maxLen)
+					defer r.Release()
+
+					assert.Zero(t, r.Remaining())
+
+					buf := make([]byte, 16)
+					n, readErr := r.Read(buf)
+					assert.Zero(t, n)
+					require.ErrorIs(t, readErr, io.EOF)
+
+					// Direct-read path (len >= bufSize) must also return EOF.
+					bigBuf := make([]byte, maxBufferSize)
+					n, readErr = r.Read(bigBuf)
+					assert.Zero(t, n)
+					require.ErrorIs(t, readErr, io.EOF)
+
+					_, readErr = r.ReadByte()
+					require.ErrorIs(t, readErr, io.EOF)
+
+					_, readErr = r.ReadN(4)
+					require.ErrorIs(t, readErr, io.EOF)
+
+					var sub Reader
+					require.NoError(t, r.InitSubReader(&sub, 0))
+					defer sub.Release()
+					_, readErr = sub.ReadByte()
+					require.ErrorIs(t, readErr, io.EOF)
+				})
+			}
+
+			t.Run(srcName+"/"+initMode.name+"/PositiveSumOverflowClamps", func(t *testing.T) {
+				r := Reader{}
+				initMode.fn(&r, src, 8, math.MaxInt64)
+				defer r.Release()
+
+				assert.Equal(t, int64(math.MaxInt64-8), r.Remaining())
+
+				out, readErr := io.ReadAll(&r)
+				require.NoError(t, readErr)
+				assert.Equal(t, data[8:], out)
+			})
+
+			t.Run(srcName+"/"+initMode.name+"/SeekOverflowRejected", func(t *testing.T) {
+				r := Reader{}
+				initMode.fn(&r, src, 8, int64(len(data)-8))
+				defer r.Release()
+
+				_, seekErr := r.Seek(math.MaxInt64, io.SeekStart)
+				require.ErrorIs(t, seekErr, errOffset)
+
+				_, seekErr = r.Seek(-1, io.SeekStart)
+				require.ErrorIs(t, seekErr, errOffset)
+			})
+		}
+	}
 }
