@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/stretchr/testify/assert"
@@ -13,8 +15,10 @@ import (
 
 	"go.opentelemetry.io/ebpf-profiler/host"
 	"go.opentelemetry.io/ebpf-profiler/interpreter"
+	"go.opentelemetry.io/ebpf-profiler/interpreter/interpreterconfig"
 	"go.opentelemetry.io/ebpf-profiler/libc"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
+	"go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
 	"go.opentelemetry.io/ebpf-profiler/lpm"
 	"go.opentelemetry.io/ebpf-profiler/metrics"
 	sdtypes "go.opentelemetry.io/ebpf-profiler/nativeunwind/stackdeltatypes"
@@ -598,4 +602,124 @@ func TestSynchronizeProcessRunEnrichers(t *testing.T) {
 	require.Equal(2, enricherCalls)
 	meta, _ = pm.metaForPID(pid)
 	require.Equal("foobarbaz", meta.ExtraMeta[key])
+}
+
+type panickingProbeAttacher struct {
+	panicPID libpf.PID
+}
+
+func (p panickingProbeAttacher) Match(_ process.Process, _ *process.RawMapping) bool {
+	return true
+}
+
+func (p panickingProbeAttacher) Attach(pr process.Process, _ *process.RawMapping,
+	_ libpf.FileID, _ *pfelf.Reference,
+) error {
+	if pr.PID() == p.panicPID {
+		panic("simulated probe attacher panic")
+	}
+	return nil
+}
+
+func (p panickingProbeAttacher) Detach(libpf.PID) {}
+
+type panickingDetachInstance struct {
+	TestInstance
+}
+
+func (p *panickingDetachInstance) Detach(interpreter.EbpfHandler, libpf.PID) error {
+	panic("simulated interpreter detach panic")
+}
+
+// TestSynchronizeProcessReleasesLockOnPanic verifies that panics inside
+// locked sections of SynchronizeProcess (newFrameMapping probe/interpreter
+// attachment and processRemovedInterpreters detach) release pm.mu via defer
+// so that a recovered panic does not deadlock subsequent SynchronizeProcess
+// or CleanupPIDs calls.
+func TestSynchronizeProcessReleasesLockOnPanic(t *testing.T) {
+	t.Run("probe attacher panic in newFrameMapping", func(t *testing.T) {
+		elfPath, err := os.Executable()
+		require.NoError(t, err)
+
+		pm, err := New(Config{
+			InterpretersConfig:    interpreterconfig.NoInterpreters(),
+			MonitorInterval:       time.Hour,
+			ExecutableUnloadDelay: time.Hour,
+			EbpfHandler:           &testEbpfHandler{},
+			StackDeltaProvider:    oneBlockDeltaProvider{},
+			IncludeEnvVars:        libpf.Set[string]{},
+		})
+		require.NoError(t, err)
+		t.Cleanup(pm.Close)
+
+		const panicPID libpf.PID = 101
+		const nextPID libpf.PID = 202
+		pm.RegisterProbeAttacher(panickingProbeAttacher{panicPID: panicPID})
+
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			pm.SynchronizeProcess(&exitingProcess{
+				testProcess: testProcess{
+					pid: panicPID,
+					mappings: []process.RawMapping{{
+						Vaddr:  0x1000,
+						Length: 0x1000,
+						Flags:  elf.PF_R | elf.PF_X,
+						Device: 1,
+						Inode:  2,
+						Path:   elfPath,
+					}},
+				},
+				elfPath: elfPath,
+			})
+		}()
+		require.Equal(t, "simulated probe attacher panic", recovered)
+
+		done := make(chan struct{})
+		go func() {
+			pm.SynchronizeProcess(&testProcess{pid: nextPID, exe: libpf.Intern("/bin/ok")})
+			pm.CleanupPIDs()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("deadlocked waiting for SynchronizeProcess/CleanupPIDs after recovered panic")
+		}
+	})
+
+	t.Run("interpreter detach panic in processRemovedInterpreters", func(t *testing.T) {
+		const panicPID libpf.PID = 101
+		const nextPID libpf.PID = 202
+		oid := util.OnDiskFileIdentifier{DeviceID: 1, InodeNum: 2}
+		pm := &ProcessManager{
+			ebpf:                     &testEbpfHandler{},
+			interpreterTracerEnabled: true,
+			interpreters: map[libpf.PID]map[util.OnDiskFileIdentifier]interpreter.Instance{
+				panicPID: {oid: &panickingDetachInstance{}},
+			},
+			pidToProcessInfo: map[libpf.PID]*processInfo{panicPID: {}},
+			exitEvents:       make(map[libpf.PID]times.KTime),
+		}
+
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			pm.SynchronizeProcess(&testProcess{pid: panicPID})
+		}()
+		require.Equal(t, "simulated interpreter detach panic", recovered)
+
+		done := make(chan struct{})
+		go func() {
+			pm.SynchronizeProcess(&testProcess{pid: nextPID, exe: libpf.Intern("/bin/ok")})
+			pm.CleanupPIDs()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("deadlocked waiting for SynchronizeProcess/CleanupPIDs after recovered panic")
+		}
+	})
 }

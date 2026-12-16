@@ -378,11 +378,11 @@ func (pm *ProcessManager) processRemovedInterpreters(pid libpf.PID,
 			anonymousMappingsWanted = anonymousMappingsWanted || instance.UsesAnonymousMappings()
 			continue
 		}
+		delete(pm.interpreters[pid], key)
 		if err := instance.Detach(pm.ebpf, pid); err != nil {
 			log.Errorf("Failed to unload interpreter for PID %d: %v",
 				pid, err)
 		}
-		delete(pm.interpreters[pid], key)
 	}
 
 	if len(pm.interpreters[pid]) == 0 {
@@ -444,21 +444,23 @@ func (pm *ProcessManager) newFrameMapping(pr process.Process, m *process.RawMapp
 		return libpf.FrameMapping{}, anonymousMappingsWanted, err
 	}
 
-	pm.mu.Lock()
-	pm.assignLibcInfo(pr.PID(), ei.LibcInfo)
-	if ei.Data != nil {
-		bias := libpf.Address(m.Vaddr - elfSpaceVA)
-		if updatedAnonymousMappingsWanted, err := pm.handleNewInterpreter(
-			pr, bias, m.GetOnDiskFileIdentifier(), ei.Data, anonymousMappingsWanted,
-		); err != nil {
-			log.Errorf("Failed to handle new interpreter for PID %d file %v: %v",
-				pr.PID(), m.Path, err)
-		} else {
-			anonymousMappingsWanted = updatedAnonymousMappingsWanted
+	func() {
+		pm.mu.Lock()
+		defer pm.mu.Unlock()
+		pm.assignLibcInfo(pr.PID(), ei.LibcInfo)
+		if ei.Data != nil {
+			bias := libpf.Address(m.Vaddr - elfSpaceVA)
+			if updatedAnonymousMappingsWanted, err := pm.handleNewInterpreter(
+				pr, bias, m.GetOnDiskFileIdentifier(), ei.Data, anonymousMappingsWanted,
+			); err != nil {
+				log.Errorf("Failed to handle new interpreter for PID %d file %v: %v",
+					pr.PID(), m.Path, err)
+			} else {
+				anonymousMappingsWanted = updatedAnonymousMappingsWanted
+			}
 		}
-	}
-	pm.attachProbesForMapping(pr, m, info.mappingFile.Value().FileID, elfRef)
-	pm.mu.Unlock()
+		pm.attachProbesForMapping(pr, m, info.mappingFile.Value().FileID, elfRef)
+	}()
 
 	return libpf.NewFrameMapping(libpf.FrameMappingData{
 		File:       info.mappingFile,
@@ -621,34 +623,44 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
 		return
 	}
 
-	pm.mu.Lock()
-	// execve preserves the tgid, so a re-exec of the same path is invisible
-	// here and leaves env vars and the process context unrefreshed. Detecting
-	// it needs a sched_process_exec tracepoint.
-	updateProcessMeta := exe != libpf.NullString && exe != info.meta.Executable
+	var (
+		updateProcessMeta               bool
+		internalEnvVars                 map[libpf.String]libpf.String
+		oldMappings                     []Mapping
+		newProcess                      bool
+		oldProcessContext               processcontext.Info
+		numInterpreters                 int
+		collectAnonymousMappings        bool
+		previousAnonymousMappingsWanted bool
+	)
+	func() {
+		pm.mu.Lock()
+		defer pm.mu.Unlock()
+		// execve preserves the tgid, so a re-exec of the same path is invisible
+		// here and leaves env vars and the process context unrefreshed. Detecting
+		// it needs a sched_process_exec tracepoint.
+		updateProcessMeta = exe != libpf.NullString && exe != info.meta.Executable
 
-	// Get existing info
-	internalEnvVars := info.meta.InternalEnvVariables
-	oldMappings := info.mappings
-	newProcess := len(info.mappings) == 0
-	// An exec replaces the image, so the previous context no longer applies.
-	oldProcessContext := info.processContext
-	if updateProcessMeta {
-		oldProcessContext = processcontext.Info{}
-	}
-	var numInterpreters int
-	collectAnonymousMappings := false
-	if intrp, ok := pm.interpreters[pid]; ok {
-		numInterpreters = len(intrp)
-		for _, instance := range intrp {
-			if instance.UsesAnonymousMappings() {
-				collectAnonymousMappings = true
-				break
+		// Get existing info
+		internalEnvVars = info.meta.InternalEnvVariables
+		oldMappings = info.mappings
+		newProcess = len(info.mappings) == 0
+		// An exec replaces the image, so the previous context no longer applies.
+		oldProcessContext = info.processContext
+		if updateProcessMeta {
+			oldProcessContext = processcontext.Info{}
+		}
+		if intrp, ok := pm.interpreters[pid]; ok {
+			numInterpreters = len(intrp)
+			for _, instance := range intrp {
+				if instance.UsesAnonymousMappings() {
+					collectAnonymousMappings = true
+					break
+				}
 			}
 		}
-	}
-	previousAnonymousMappingsWanted := collectAnonymousMappings
-	pm.mu.Unlock()
+		previousAnonymousMappingsWanted = collectAnonymousMappings
+	}()
 
 	// Create a lookup map for the old mappings
 	mpRemove := make(map[uint64]*Mapping, len(oldMappings))
@@ -809,15 +821,17 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
 	for _, m := range mpRemove {
 		numChanges += pm.processRemovedMapping(pid, m)
 	}
-	pm.mu.Lock()
-	pm.pidPageToMappingInfoSize -= min(pm.pidPageToMappingInfoSize, numChanges)
-	collectAnonymousMappings = pm.processRemovedInterpreters(pid, interpretersValid)
-	if collectAnonymousMappings != previousAnonymousMappingsWanted {
-		if err := pm.updatePIDAnonymousMappingInterest(pid, collectAnonymousMappings); err != nil {
-			log.Debugf("Failed to update anonymous mapping interest for PID %d: %v", pid, err)
+	func() {
+		pm.mu.Lock()
+		defer pm.mu.Unlock()
+		pm.pidPageToMappingInfoSize -= min(pm.pidPageToMappingInfoSize, numChanges)
+		collectAnonymousMappings = pm.processRemovedInterpreters(pid, interpretersValid)
+		if collectAnonymousMappings != previousAnonymousMappingsWanted {
+			if err := pm.updatePIDAnonymousMappingInterest(pid, collectAnonymousMappings); err != nil {
+				log.Debugf("Failed to update anonymous mapping interest for PID %d: %v", pid, err)
+			}
 		}
-	}
-	pm.mu.Unlock()
+	}()
 
 	// Add new mappings
 	numChanges = 0
@@ -894,13 +908,15 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
 func (pm *ProcessManager) CleanupPIDs() {
 	deadPids := make([]libpf.PID, 0, 16)
 
-	pm.mu.RLock()
-	for pid := range pm.pidToProcessInfo {
-		if live, _ := isPIDLive(pid); !live {
-			deadPids = append(deadPids, pid)
+	func() {
+		pm.mu.RLock()
+		defer pm.mu.RUnlock()
+		for pid := range pm.pidToProcessInfo {
+			if live, _ := isPIDLive(pid); !live {
+				deadPids = append(deadPids, pid)
+			}
 		}
-	}
-	pm.mu.RUnlock()
+	}()
 
 	for _, pid := range deadPids {
 		pm.processPIDExit(pid)

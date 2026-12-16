@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/cilium/ebpf/ringbuf"
 
 	"go.opentelemetry.io/ebpf-profiler/internal/log"
+	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/metrics"
 	"go.opentelemetry.io/ebpf-profiler/process"
 	"go.opentelemetry.io/ebpf-profiler/support"
@@ -46,18 +48,36 @@ func (t *Tracer) StartPIDEventProcessor(ctx context.Context) {
 
 // Process the PID events that are incoming in the Tracer channel.
 func (t *Tracer) processPIDEvents(ctx context.Context) {
+	t.processPIDEventsWith(ctx, func(pidTid libpf.PIDTID) {
+		t.processManager.SynchronizeProcess(process.New(pidTid.PID(), pidTid.TID()))
+	}, t.processManager.CleanupPIDs)
+}
+
+func (t *Tracer) processPIDEventsWith(ctx context.Context,
+	syncFn func(libpf.PIDTID), cleanupFn func(),
+) {
 	pidCleanupTicker := time.NewTicker(t.intervals.PIDCleanupInterval())
 	defer pidCleanupTicker.Stop()
 	for ctx.Err() == nil {
 		select {
 		case pidTid := <-t.pidEvents:
-			t.processManager.SynchronizeProcess(process.New(pidTid.PID(), pidTid.TID()))
+			synchronizeProcessSafe(pidTid, syncFn)
 		case <-pidCleanupTicker.C:
-			t.processManager.CleanupPIDs()
+			cleanupFn()
 		case <-ctx.Done():
 			return
 		}
 	}
+}
+
+func synchronizeProcessSafe(pidTid libpf.PIDTID, syncFn func(libpf.PIDTID)) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Errorf("Recovered from panic in SynchronizeProcess for PID %d TID %d: %v\n%s",
+				pidTid.PID(), pidTid.TID(), r, debug.Stack())
+		}
+	}()
+	syncFn(pidTid)
 }
 
 // handleGenericPID triggers immediate processing of eBPF-reported PIDs.
